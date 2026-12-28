@@ -301,8 +301,8 @@ def sections():
                    less=tv("seek", "-10"), more=tv("seek", "+10")),
             Button("Mute / unmute", lambda app: app.run(["unmute" if app.state["muted"] else "mute"])),
             Button("Stop everything", tv("stop")),
-            Button("Stop the picture only", tv("stop", "picture")),
-            Button("Stop SSTV / Morse sound only", tv("stop", "sound")),
+            Button("Stop only the picture", tv("stop", "picture")),
+            Button("Stop only SSTV / Morse", tv("stop", "sound")),
         ]),
         Section("Channels", "Channels of the last playlist", []),
         Section("Playlist", "Open an m3u playlist", [
