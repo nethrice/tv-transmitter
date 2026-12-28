@@ -1,18 +1,28 @@
 #!/bin/bash
 # tv - show things on the HDMI output (for example an analog TV transmitter)
-#   tv play [-l] FILE|URL...   video, audio, images or streams (-l = loop)
-#   tv text "MESSAGE"          big centred text (or pipe text in)
-#   tv test [options] [TEXT]   test cards; see 'tv test --help'
-#   tv stop | status | log
-#   tv airplay on|off|status  AirPlay receiver (pauses while tv shows something)
+#   tv play [-l] FILE|URL...     video, audio, images, streams or playlists (-l = loop)
+#   tv text "MESSAGE"            big centred text (or pipe text in)
+#   tv test [options] [TEXT]     test cards; see 'tv test --help'
+#   tv sstv [options] IMAGE      send a picture as SSTV sound; see 'tv sstv --help'
+#   tv morse [options] TEXT      Morse code as sound, text or both; see 'tv morse --help'
+#   tv m3u FILE|URL [CHANNEL]    open a playlist, at a channel number or name
+#   tv channels [SEARCH]         list its channels
+#   tv next | prev | goto CHANNEL
+#   tv pause | resume | mute | unmute | seek +30 | vol 0-100 | now
+#   tv stop [sound|picture]      stop everything, or just one of them
+#   tv status | log
+#   tv airplay on|off|status     AirPlay receiver (pauses while tv shows something)
 set -euo pipefail
 UNIT=tv-display
+SOUND=tv-sound
+HELPER=$(dirname "$(realpath "$0")")/tv-helper
 CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/tv/config
 # shellcheck disable=SC1090
 [ ! -f "$CONFIG" ] || . "$CONFIG"
 DIR=${XDG_CACHE_HOME:-$HOME/.cache}/tv
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-mkdir -p "$DIR"
+mkdir -p "$DIR"; chmod 700 "$DIR"  # logs and playlists can contain account details
+IPC=$XDG_RUNTIME_DIR/tv-player
 
 # first HDMI sound output, unless TV_AUDIO is set in the config
 audio_device() {
@@ -21,13 +31,15 @@ audio_device() {
   echo "${d:-auto}"
 }
 stop() {
-  systemctl --user stop "$UNIT" 2>/dev/null || true
-  systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+  local unit=${1:-$UNIT}
+  systemctl --user stop "$unit" 2>/dev/null || true
+  systemctl --user reset-failed "$unit" 2>/dev/null || true
 }
 show() {
   local audio; audio=$(audio_device)
   stop
   : > "$DIR/mpv.log"
+  local tries=${WAIT:-20}
   # vo=sdl on KMS: unlike vo=drm it also works on drivers without DRM atomic support
   systemd-run --user --quiet --collect --unit="$UNIT" --working-directory="$PWD" \
     -p Conflicts=tv-airplay.service -p After=tv-airplay.service \
@@ -35,18 +47,138 @@ show() {
     --setenv=SDL_VIDEODRIVER=kmsdrm -- \
     mpv --no-config --no-terminal --log-file="$DIR/mpv.log" --msg-level=all=warn \
     --vo=sdl --fs --profile=fast \
-    --hwdec=no --audio-device="$audio" --no-input-terminal "$@"
-  for _ in {1..20}; do
+    --hwdec=no --audio-device="$audio" --no-input-terminal \
+    --input-ipc-server="$IPC" --osd-margin-x=64 --osd-margin-y=48 "${@//\$/\$\$}" # systemd would expand $
+  while [ $((tries--)) -gt 0 ]; do
     sleep 0.25
     systemctl --user is-active --quiet "$UNIT" || break
-    if grep -q 'cplayer\] VO: \[sdl\]' "$DIR/mpv.log"; then echo "on air"; return; fi
+    if grep -q 'cplayer\] VO: \[' "$DIR/mpv.log"; then echo "on air"; return; fi
   done
   if systemctl --user is-active --quiet "$UNIT"; then
-    echo "playing, but no picture (audio-only, or video output failed: see 'tv log')" >&2
+    echo "running, but no picture yet (still connecting, audio only, or failed: see 'tv now' and 'tv log')" >&2
   else
     echo "player exited (finished or failed); log:" >&2; grep -E '\]\[[wef]\]' "$DIR/mpv.log" | tail -5 >&2; return 1; fi
 }
-usage() { sed -n '2,7p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+# plays a sound over whatever is on screen: play_sound FILE LOOP(0/1) VOLUME MUTE_PICTURE(0/1)
+play_sound() {
+  local audio opts=() props=(); audio=$(audio_device)
+  [ "$2" = 0 ] || opts+=(--loop-file=inf)
+  [ -z "$3" ] || opts+=(--volume="$3")
+  [ "$4" = 0 ] || props=(-p ExecStartPre="-\"$HELPER\" ctl --quiet mute" -p ExecStopPost="-\"$HELPER\" ctl --quiet unmute" -p StandardError=null)
+  systemd-run --user --quiet --collect --unit="$SOUND" "${props[@]}" -- \
+    mpv --no-config --no-terminal --no-video --log-file="$DIR/sound.log" --msg-level=all=warn \
+    --audio-device="$audio" "${opts[@]}" -- "${1//\$/\$\$}"
+}
+need() { [ "$1" -ge 2 ] || { echo "$2 needs a value" >&2; exit 1; }; }
+check_volume() { [[ $1 =~ ^[0-9]+$ && $1 -le 100 ]] || { echo "--volume needs 0-100" >&2; exit 1; }; }
+
+sstv_usage() { cat <<'H'
+tv sstv [options] IMAGE      IMAGE is a picture, a video (first frame) or "test"
+
+  -m, --mode MODE    martin1 (default), scottie1, robot36, pd120, ... see --list
+      --list         all modes with picture size and duration
+  -p, --picture      show the picture on the TV as well
+  -c, --crop         fill the frame by cropping instead of adding black bars
+  -l, --loop         repeat until 'tv stop sound'
+  -v, --volume N     0-100
+      --mix          keep the sound of what is playing (muted by default, as
+                     anything else in the sound spoils the received picture)
+  -o, --output FILE  save a WAV file instead of playing it
+H
+}
+morse_usage() { cat <<'H'
+tv morse [options] TEXT      <SK> style prosigns are supported; text can be piped in
+
+  -m, --mode MODE    sound (default) | text (dots and dashes on the TV) | both
+  -f, --freq HZ      pitch of the beeps, 100-10000 (default 600)
+  -w, --wpm N        speed in words per minute (default 15)
+      --farnsworth N lower overall speed: normal characters, longer gaps
+  -l, --loop         repeat until 'tv stop sound'
+  -v, --volume N     0-100
+      --solo         mute the sound of what is playing meanwhile
+  -o, --output FILE  save a WAV file instead of playing it
+H
+}
+cmd_sstv() {
+  local mode=martin1 show=0 crop=() loop=0 vol="" mute=1 out="" image="" info
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h|--help) sstv_usage; return ;;
+      --list) "$HELPER" sstv --list; return ;;
+      -m|--mode) need $# "$1"; mode=$2; shift ;;
+      -p|--picture) show=1 ;;
+      -c|--crop) crop=(--crop) ;;
+      -l|--loop) loop=1 ;;
+      -v|--volume) need $# "$1"; check_volume "$2"; vol=$2; shift ;;
+      --mix) mute=0 ;;
+      -o|--output) need $# "$1"; out=$2; shift ;;
+      -?*) echo "unknown option: $1 (see 'tv sstv --help')" >&2; return 1 ;;
+      *) [ -z "$image" ] || { echo "one picture at a time" >&2; return 1; }; image=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$image" ] || { sstv_usage >&2; return 1; }
+  [ -n "$out" ] || stop "$SOUND"
+  info=$("$HELPER" sstv --mode="$mode" "${crop[@]}" --preview="$DIR/sstv.png" --out="${out:-$DIR/sstv.wav}" -- "$image") || return 1
+  if [ -n "$out" ]; then echo "$info, saved to $out"; return; fi
+  [ $show = 0 ] || show --image-display-duration=inf -- "$DIR/sstv.png" || return 1
+  play_sound "$DIR/sstv.wav" $loop "$vol" $mute
+  echo "sending $info"
+}
+cmd_morse() {
+  local mode=sound freq=600 wpm=15 farns=() loop=0 vol="" mute=0 out="" words=() text code pretty
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h|--help) morse_usage; return ;;
+      -m|--mode) need $# "$1"; mode=$2; shift ;;
+      -f|--freq) need $# "$1"; freq=$2; shift ;;
+      -w|--wpm) need $# "$1"; wpm=$2; shift ;;
+      --farnsworth) need $# "$1"; farns=(--farnsworth="$2"); shift ;;
+      -l|--loop) loop=1 ;;
+      -v|--volume) need $# "$1"; check_volume "$2"; vol=$2; shift ;;
+      --solo) mute=1 ;;
+      -o|--output) need $# "$1"; out=$2; shift ;;
+      --) shift; words+=("$@"); break ;;
+      -?*) echo "unknown option: $1 (see 'tv morse --help')" >&2; return 1 ;;
+      *) words+=("$1") ;;
+    esac
+    shift
+  done
+  case $mode in sound|text|both) ;; *) echo "--mode is sound, text or both" >&2; return 1 ;; esac
+  if [ ${#words[@]} -gt 0 ]; then text="${words[*]}"; elif [ ! -t 0 ]; then text=$(cat); else morse_usage >&2; return 1; fi
+  [ -n "$out" ] || [ "$mode" = text ] || stop "$SOUND"
+  local wav=(); [ "$mode" = text ] && [ -z "$out" ] || wav=(--out="${out:-$DIR/morse.wav}")
+  code=$("$HELPER" morse --freq="$freq" --wpm="$wpm" "${farns[@]}" "${wav[@]}" -- "$text") || return 1
+  echo "$code"
+  if [ -n "$out" ]; then echo "saved to $out"; return; fi
+  if [ "$mode" != sound ]; then
+    pretty=$("$HELPER" morse --pretty -- "$text" 2>/dev/null)
+    show_text "$text"$'\n\n'"$pretty" || return 1
+  fi
+  [ "$mode" = text ] || play_sound "$DIR/morse.wav" $loop "$vol" $mute
+}
+# opens a playlist; an empty source means the last one
+open_m3u() {
+  local start
+  start=$("$HELPER" m3u -- "$1" "${2:-}") || return 1
+  WAIT=60 show --playlist="$DIR/channels.m3u" --playlist-start="$start" --loop-playlist=inf --prefetch-playlist=no \
+    --script="$(dirname "$HELPER")/tv-channels.lua" --script-opts=tv-channels-file="$DIR/channels.json" \
+    --osd-playing-msg='${playlist-pos-1}. ${media-title}' --osd-playing-msg-duration=4000
+}
+show_text() {
+  local size=80 n=${#1}
+  # long messages get smaller letters so they still fit
+  [ "$n" -le 90 ] || size=$(( 80 * 95 / (n / 10 + 86) ))
+  [ "$n" -le 200 ] || size=$(( size * 14 / (n / 40 + 9) ))
+  [ $size -ge 24 ] || size=24
+  # blank lines would end an SRT cue, so pad them
+  { printf '1\n00:00:00,000 --> 99:00:00,000\n'
+    printf '%s\n' "$1" | sed 's/^[[:space:]]*$/\xc2\xa0/'; } > "$DIR/text.srt"
+  show --sub-file="$DIR/text.srt" --sub-font="DejaVu Sans" --sub-bold=yes \
+    --sub-font-size=$size --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
+    --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=1280x720:r=2"
+}
+usage() { sed -n '2,14p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
 
 test_usage() { cat <<'H'
 tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
@@ -57,6 +189,7 @@ tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = no
                      or a path to your own image or video (loops)
   -s, --sound MODE   short (2s tone, default) | on (constant tone) | beep | off
   -t, --time SECS    stop by itself after SECS (default: stay until 'tv stop')
+  -f, --freq HZ      pitch of the tone or beep, 20-20000 (default 440, beep 1000)
   -v, --volume N     0-100
   -k, --clock        add a running clock
   -g, --guides       add overscan boxes and circle (on by default for bars)
@@ -66,17 +199,19 @@ H
 }
 # sets GRAPH (video), AUDIOSRC and TESTOPTS from the arguments
 test_build() {
-  local card=bars sound=short secs="" clock=0 guides="" text src size longest pos
+  local card=bars sound=short freq="" secs="" clock=0 guides="" text src size longest pos
   text=$(hostname); TESTOPTS=(); AUDIOSRC=""
   local words=() given=0
   while [ $# -gt 0 ]; do
     case $1 in
-      -c|--card|-s|--sound|-t|--time|-v|--volume)
+      -c|--card|-s|--sound|-t|--time|-v|--volume|-f|--freq)
         [ $# -ge 2 ] || { echo "$1 needs a value" >&2; return 1; } ;;&
       -c|--card) card=$2; shift ;;
       -s|--sound) sound=$2; shift ;;
       -t|--time) secs=$2; shift
         [[ $secs =~ ^[0-9]+$ && $secs -gt 0 ]] || { echo "--time needs whole seconds" >&2; return 1; } ;;
+      -f|--freq) freq=$2; shift
+        [[ $freq =~ ^[0-9]+$ && $freq -ge 20 && $freq -le 20000 ]] || { echo "--freq needs 20-20000" >&2; return 1; } ;;
       -v|--volume) shift
         [[ $1 =~ ^[0-9]+$ && $1 -le 100 ]] || { echo "--volume needs 0-100" >&2; return 1; }
         TESTOPTS+=(--volume="$1") ;;
@@ -123,9 +258,9 @@ test_build() {
   esac
 
   case $sound in
-    short) AUDIOSRC="sine=f=440:d=2,apad" ;;
-    on)    AUDIOSRC="sine=f=440" ;;
-    beep)  AUDIOSRC="aevalsrc='0.2*sin(2*PI*1000*t)*lt(mod(t,1),0.1)':s=48000" ;;
+    short) AUDIOSRC="sine=f=${freq:-440}:d=2,apad" ;;
+    on)    AUDIOSRC="sine=f=${freq:-440}" ;;
+    beep)  AUDIOSRC="aevalsrc='0.2*sin(2*PI*${freq:-1000}*t)*lt(mod(t,1),0.1)':s=48000" ;;
     off)   ;;
     *) echo "--sound is short, on, beep or off" >&2; return 1 ;;
   esac
@@ -161,22 +296,33 @@ case $cmd in
     loop=()
     if [ "${1:-}" = -l ]; then loop=(--loop-playlist=inf); shift; fi
     [ $# -gt 0 ] || usage 1
+    if [ $# = 1 ]; then case ${1%%\?*} in *.m3u|*.m3u8|*.M3U|*.M3U8) open_m3u "$1"; exit ;; esac; fi
+    case $1 in *://*) WAIT=60 ;; esac
     show "${loop[@]}" --image-display-duration=10 -- "$@" ;;
   text)
     if [ $# -gt 0 ]; then msg="$*"; else msg=$(cat); fi
-    # blank lines would end an SRT cue, so pad them
-    { printf '1\n00:00:00,000 --> 99:00:00,000\n'
-      printf '%s\n' "$msg" | sed 's/^[[:space:]]*$/\xc2\xa0/'; } > "$DIR/text.srt"
-    show --sub-file="$DIR/text.srt" --sub-font="DejaVu Sans" --sub-bold=yes \
-      --sub-font-size=80 --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
-      --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=1280x720:r=2" ;;
+    show_text "$msg" ;;
   test)
     case ${1:-} in -h|--help|list) test_usage; exit ;; esac
     DRYRUN=0; test_build "$@" || exit 1
     [ $DRYRUN = 0 ] || { printf '%s\n' "$GRAPH"; exit; }
     if [ -n "$AUDIOSRC" ]; then TESTOPTS+=(--audio-file="av://lavfi:$AUDIOSRC"); else TESTOPTS+=(--audio=no); fi
     show "${TESTOPTS[@]}" -- "av://lavfi:$GRAPH" ;;
-  stop) stop; echo "off (back to console)" ;;
+  sstv) cmd_sstv "$@" ;;
+  morse) cmd_morse "$@" ;;
+  m3u) [ $# -ge 1 ] || usage 1 >&2
+    src=$1; shift; open_m3u "$src" "$*" ;;
+  goto|channel)
+    [ $# -ge 1 ] || usage 1 >&2
+    if systemctl --user is-active --quiet "$UNIT"; then "$HELPER" ctl goto "$@"; else open_m3u "" "$*"; fi ;;
+  next|prev|pause|resume|mute|unmute|seek|vol|now|channels) "$HELPER" ctl "$cmd" "$@" ;;
+  stop)
+    case ${1:-all} in
+      all) stop "$SOUND"; stop; echo "off (back to console)" ;;
+      sound) stop "$SOUND"; echo "sound off" ;;
+      picture) stop; echo "picture off (back to console)" ;;
+      *) usage 1 >&2 ;;
+    esac ;;
   status) systemctl --user status "$UNIT" --no-pager 2>/dev/null || echo "nothing playing" ;;
   airplay)
     case ${1:-status} in

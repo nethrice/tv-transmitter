@@ -1,0 +1,540 @@
+#!/usr/bin/python3 -I
+"""Helper behind the `tv` command: SSTV and Morse audio, playlists, player control."""
+import argparse, array, json, math, os, re, socket, subprocess, sys, time, urllib.parse, urllib.request, wave
+
+RATE = 48000
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tv")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+IPC = os.path.join(RUNTIME, "tv-player")
+CHANNELS = os.path.join(CACHE, "channels.json")
+
+
+# ---------------------------------------------------------------- SSTV
+
+# name: (VIS code, family, width, height, scan time in ms, ...)
+# PD:      scan ms per component
+# Pasokon: length of one time unit in ms
+SSTV = {
+    "martin1":   (44, "martin", 320, 256, 146.432),
+    "martin2":   (40, "martin", 320, 256, 73.216),
+    "martin3":   (36, "martin", 320, 128, 146.432),
+    "martin4":   (32, "martin", 320, 128, 73.216),
+    "scottie1":  (60, "scottie", 320, 256, 138.24),
+    "scottie2":  (56, "scottie", 320, 256, 88.064),
+    "scottie3":  (52, "scottie", 320, 128, 138.24),
+    "scottie4":  (48, "scottie", 320, 128, 88.064),
+    "scottiedx": (76, "scottie", 320, 256, 345.6),
+    "robot36":   (8, "robot36", 320, 240, 88.0),
+    "robot72":   (12, "robot72", 320, 240, 138.0),
+    "bw8":       (2, "bw", 160, 120, 60.0, 7.0),
+    "bw12":      (6, "bw", 160, 120, 93.0, 7.0),
+    "bw24":      (10, "bw", 320, 240, 93.0, 7.0),
+    "bw36":      (14, "bw", 320, 240, 138.0, 12.0),
+    "pd50":      (93, "pd", 320, 256, 91.52),
+    "pd90":      (99, "pd", 320, 256, 170.24),
+    "pd120":     (95, "pd", 640, 496, 121.6),
+    "pd160":     (98, "pd", 512, 400, 195.584),
+    "pd180":     (96, "pd", 640, 496, 183.04),
+    "pd240":     (97, "pd", 640, 496, 244.48),
+    "pd290":     (94, "pd", 800, 616, 228.8),
+    "pasokon3":  (113, "pasokon", 640, 496, 1000 / 4800),
+    "pasokon5":  (114, "pasokon", 640, 496, 1000 / 3200),
+    "pasokon7":  (115, "pasokon", 640, 496, 1000 / 2400),
+    "wraase120": (63, "wraase", 320, 256, 156.5),
+    "wraase180": (55, "wraase", 320, 256, 235.0),
+}
+ALIASES = {"m": "martin", "s": "scottie", "r": "robot", "p": "pasokon", "sc2-": "wraase", "w": "wraase"}
+
+
+def sstv_mode(name):
+    key = re.sub(r"[\s_]", "", name.lower())
+    m = re.fullmatch(r"(m|s|r|p|sc2-|w)(\d+|dx)", key)
+    if m:
+        key = ALIASES[m[1]] + m[2]
+    if key not in SSTV:
+        sys.exit(f"unknown SSTV mode: {name} (see 'tv sstv --list')")
+    return key
+
+
+def sstv_segments(mode, rgb):
+    """Yield (frequencies, milliseconds per frequency) for a whole transmission."""
+    import numpy as np
+    vis, family, w, h, scan, *extra = SSTV[mode]
+    img = np.frombuffer(rgb, np.uint8).reshape(h, w, 3).astype(float)
+    r, g, b = img[..., 0], img[..., 1], img[..., 2]
+    y = 16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256
+    ry = 128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256
+    by = 128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256
+    line = lambda values, ms: (1500 + np.clip(values, 0, 255) * 800 / 255, ms / len(values))
+    tone = lambda hz, ms: (np.array([float(hz)]), ms)
+
+    # calibration header, then the VIS code: 7 bits, lowest first, and even parity
+    yield from (tone(1900, 300), tone(1200, 10), tone(1900, 300), tone(1200, 30))
+    bits = [vis >> i & 1 for i in range(7)]
+    for bit in bits + [sum(bits) % 2]:
+        yield tone(1100 if bit else 1300, 30)
+    yield tone(1200, 30)
+
+    if family == "martin":
+        for n in range(h):
+            yield from (tone(1200, 4.862), tone(1500, 0.572))
+            for c in (g, b, r):
+                yield from (line(c[n], scan), tone(1500, 0.572))
+    elif family == "scottie":
+        yield tone(1200, 9)
+        for n in range(h):
+            yield from (tone(1500, 1.5), line(g[n], scan), tone(1500, 1.5), line(b[n], scan))
+            yield from (tone(1200, 9), tone(1500, 1.5), line(r[n], scan))
+    elif family == "robot36":
+        for n in range(h):
+            pair = slice(n - n % 2, n - n % 2 + 2)
+            yield from (tone(1200, 9), tone(1500, 3), line(y[n], scan))
+            yield from (tone(2300 if n % 2 else 1500, 4.5), tone(1900, 1.5))
+            yield line((by if n % 2 else ry)[pair].mean(0), scan / 2)
+    elif family == "robot72":
+        for n in range(h):
+            yield from (tone(1200, 9), tone(1500, 3), line(y[n], scan))
+            yield from (tone(1500, 4.5), tone(1900, 1.5), line(ry[n], scan / 2))
+            yield from (tone(2300, 4.5), tone(1500, 1.5), line(by[n], scan / 2))
+    elif family == "bw":
+        grey = 0.299 * r + 0.587 * g + 0.114 * b
+        for n in range(h):
+            yield from (tone(1200, extra[0]), line(grey[n], scan))
+    elif family == "pd":
+        for n in range(0, h, 2):
+            yield from (tone(1200, 20), tone(1500, 2.08), line(y[n], scan))
+            yield from (line(ry[n:n + 2].mean(0), scan), line(by[n:n + 2].mean(0), scan), line(y[n + 1], scan))
+    elif family == "pasokon":
+        for n in range(h):
+            yield from (tone(1200, 25 * scan), tone(1500, 5 * scan))
+            for c in (r, g, b):
+                yield from (line(c[n], 640 * scan), tone(1500, 5 * scan))
+    elif family == "wraase":
+        for n in range(h):
+            yield from (tone(1200, 5.5225), tone(1500, 0.5))
+            for c in (r, g, b):
+                yield line(c[n], scan)
+
+
+def load_image(path, w, h, crop):
+    if path == "test":
+        source = ["-f", "lavfi", "-i", f"testsrc=s={w}x{h}"]
+        fit = "null"
+    else:
+        if not os.path.isfile(path):
+            sys.exit(f"no such file: {path}")
+        source = ["-i", "file:" + path]
+        fit = (f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}" if crop else
+               f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:-1:-1")
+    p = subprocess.run(["ffmpeg", "-v", "error", *source, "-frames:v", "1", "-vf", fit + ",setsar=1",
+                        "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True)
+    if len(p.stdout) != w * h * 3:
+        sys.exit(f"not a usable picture: {path}")
+    return p.stdout
+
+
+def write_wav(path, chunks):
+    with wave.open(path, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(RATE)
+        for c in chunks:
+            f.writeframesraw(c)
+
+
+def sstv_audio(segments):
+    """Phase-continuous tone; timing is tracked exactly, so rounding never slants the picture."""
+    import numpy as np
+    quiet = bytes(RATE // 4 * 2)
+    yield quiet
+    phase, start, done, batch, size = 0.0, 0.0, 0, [], 0
+
+    def render(batch, start, done):
+        freqs = np.concatenate([f for f, _ in batch])
+        ends = start + np.cumsum(np.concatenate([np.full(len(f), ms) for f, ms in batch])) * RATE / 1000
+        n = np.arange(done, math.ceil(ends[-1]))
+        steps = freqs[np.minimum(np.searchsorted(ends, n, side="right"), len(freqs) - 1)] * 2 * np.pi / RATE
+        return ends[-1], n, steps
+
+    def flush():
+        nonlocal phase, start, done, batch, size
+        start, n, steps = render(batch, start, done)
+        batch, size = [], 0
+        if len(n):
+            done = int(n[-1]) + 1
+            angles = phase + np.cumsum(steps)
+            phase = angles[-1] % (2 * np.pi)
+            return (np.sin(angles) * 0.8 * 32767).astype("<i2").tobytes()
+        return b""
+
+    for seg in segments:
+        batch.append(seg)
+        size += len(seg[0]) * seg[1]
+        if size > 5000:
+            yield flush()
+    if batch:
+        yield flush()
+    yield quiet
+
+
+def cmd_sstv(a):
+    if a.list:
+        print(f"{'mode':<11}{'size':<9}{'time':>6}")
+        for name in SSTV:
+            print(f"{name:<11}{SSTV[name][2]}x{SSTV[name][3]:<5}{sstv_seconds(name):>5.0f}s")
+        print("Short names work too: m1 m2 s1 s2 sdx r36 r72 p3 p5 p7 w120 w180")
+        return
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        sys.exit("SSTV needs numpy: sudo apt install python3-numpy")
+    mode = sstv_mode(a.mode)
+    _, _, w, h, *_ = SSTV[mode]
+    rgb = load_image(a.image, w, h, a.crop)
+    write_wav(a.out, sstv_audio(sstv_segments(mode, rgb)))
+    if a.preview:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+                        "-i", "-", "-frames:v", "1", "-update", "1", a.preview], input=rgb, check=True)
+    print(f"SSTV {mode}, {w}x{h}, {sstv_seconds(mode):.0f} seconds")
+
+
+def sstv_seconds(mode):
+    _, family, _, h, scan, *extra = SSTV[mode]
+    line = {"martin": 4.862 + 4 * 0.572 + 3 * scan, "scottie": 13.5 + 3 * scan, "robot36": 18 + 1.5 * scan,
+            "robot72": 24 + 2 * scan, "bw": sum(extra) + scan, "pd": (22.08 + 4 * scan) / 2,
+            "pasokon": 1965 * scan, "wraase": 6.0225 + 3 * scan}[family]
+    return 0.91 + (0.009 if family == "scottie" else 0) + h * line / 1000
+
+
+# ---------------------------------------------------------------- Morse
+
+MORSE = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", (
+    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --.. "
+    "----- .---- ..--- ...-- ....- ..... -.... --... ---.. ----.").split()))
+MORSE.update({
+    ".": ".-.-.-", ",": "--..--", "?": "..--..", "'": ".----.", "!": "-.-.--", "/": "-..-.", "(": "-.--.",
+    ")": "-.--.-", "&": ".-...", ":": "---...", ";": "-.-.-.", "=": "-...-", "+": ".-.-.", "-": "-....-",
+    "_": "..--.-", '"': ".-..-.", "$": "...-..-", "@": ".--.-.", "À": ".--.-", "Å": ".--.-", "Ä": ".-.-",
+    "Ą": ".-.-", "Æ": ".-.-", "Ć": "-.-..", "Ç": "-.-..", "Ę": "..-..", "É": "..-..", "È": ".-..-",
+    "Ł": ".-..-", "Ń": "--.--", "Ñ": "--.--", "Ó": "---.", "Ö": "---.", "Ø": "---.", "Ś": "...-...",
+    "Ü": "..--", "Ź": "--..-.", "Ż": "--..-"})
+
+
+def morse_words(text):
+    """[[code, ...], ...]; <SK> style prosigns are sent as one character."""
+    words, skipped = [], set()
+    for word in text.upper().split():
+        codes = []
+        for part in re.findall(r"<[A-Z]+>|.", word):
+            if len(part) > 1:
+                codes.append("".join(MORSE[c] for c in part[1:-1]))
+            elif part in MORSE:
+                codes.append(MORSE[part])
+            else:
+                skipped.add(part)
+        if codes:
+            words.append(codes)
+    if skipped:
+        print("no Morse code for: " + " ".join(sorted(skipped)), file=sys.stderr)
+    if not words:
+        sys.exit("nothing to send")
+    return words
+
+
+def morse_audio(words, hz, wpm, farnsworth):
+    unit = 1.2 / wpm
+    # Farnsworth: characters at full speed, longer gaps so the overall speed is lower
+    gap = unit if not farnsworth else (60 / farnsworth - 31 * unit) / 19
+    ramp = min(0.005, unit / 4)
+
+    def tone(sec):
+        n = round(sec * RATE)
+        edge = max(1, round(ramp * RATE))
+        out = array.array("h", (int(0.7 * 32767 * math.sin(2 * math.pi * hz * i / RATE) *
+                                    (0.5 - 0.5 * math.cos(math.pi * min(1, i / edge, (n - 1 - i) / edge))))
+                                for i in range(n)))
+        if sys.byteorder == "big":
+            out.byteswap()
+        return out.tobytes()
+
+    quiet = lambda sec: bytes(2 * round(sec * RATE))
+    mark = {".": tone(unit), "-": tone(3 * unit)}
+    yield quiet(0.25)
+    for i, word in enumerate(words):
+        if i:
+            yield quiet(7 * gap)
+        for j, code in enumerate(word):
+            if j:
+                yield quiet(3 * gap)
+            yield quiet(unit).join(mark[c] for c in code)
+    yield quiet(max(0.25, 7 * gap))
+
+
+def cmd_morse(a):
+    if not 100 <= a.freq <= 10000:
+        sys.exit("--freq must be 100 to 10000 Hz")
+    if not 1 <= a.wpm <= 100:
+        sys.exit("--wpm must be 1 to 100")
+    if a.farnsworth and not 1 <= a.farnsworth <= a.wpm:
+        sys.exit("--farnsworth must be between 1 and the --wpm speed")
+    words = morse_words(a.text)
+    if a.out:
+        write_wav(a.out, morse_audio(words, a.freq, a.wpm, a.farnsworth))
+    look = {".": "●", "-": "▬"}
+    print(" / ".join("   ".join("\u202f".join(look[c] for c in code) for code in w) for w in words) if a.pretty
+          else " / ".join(" ".join(w) for w in words))
+
+
+# ---------------------------------------------------------------- playlists
+
+SCHEMES = {"http", "https", "rtmp", "rtmps", "rtsp", "rtp", "udp", "srt", "mms", "mmsh"}
+
+
+def parse_m3u(text, base, local):
+    """Return the channels. Entries of a downloaded list may never point at local files."""
+    items, info = [], {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', line))
+            title = re.sub(r'"[^"]*"', "", line).partition(",")[2].strip()
+            info.update(title=title or attrs.get("tvg-name", ""))
+            if attrs.get("group-title"):
+                info["group"] = attrs["group-title"]
+        elif line.startswith("#EXTGRP:"):
+            info["group"] = line[8:].strip()
+        elif line.startswith("#EXTVLCOPT:"):
+            key, _, value = line[11:].partition("=")
+            key = {"http-user-agent": "user-agent", "http-referrer": "referrer"}.get(key.strip().lower())
+            if key:
+                info[key] = value.strip()
+        elif line and not line.startswith("#"):
+            url, _, headers = line.partition("|")
+            scheme = urllib.parse.urlsplit(url).scheme.lower() if "://" in url else ""
+            if local and not scheme:
+                url = os.path.normpath(os.path.join(base, url))
+            elif not local:
+                url = urllib.parse.urljoin(base, url)
+                scheme = urllib.parse.urlsplit(url).scheme.lower()
+            if scheme in SCHEMES or (local and not scheme):
+                for k, v in urllib.parse.parse_qsl(headers):
+                    if k.lower() in ("user-agent", "referer"):
+                        info["referrer" if k.lower() == "referer" else "user-agent"] = v
+                items.append({"title": info.pop("title", "") or os.path.basename(url), "url": url, **info})
+            info = {}
+    return items
+
+
+def find_channel(items, want):
+    """Index of a channel given its number, or its name (exact, then start, then anywhere)."""
+    if want.isdigit():
+        if 1 <= int(want) <= len(items):
+            return int(want) - 1
+        sys.exit(f"there are {len(items)} channels, not {want}")
+    names, want = [i["title"].lower() for i in items], want.lower()
+    for test in (str.__eq__, str.startswith, str.__contains__):
+        for n, name in enumerate(names):
+            if test(name, want):
+                return n
+    sys.exit(f"no channel matches: {want}")
+
+
+def save(path, text):
+    os.makedirs(CACHE, exist_ok=True)
+    # playlists often contain account details
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+
+
+def cmd_m3u(a):
+    if a.source:
+        local = "://" not in a.source
+        try:
+            if local:
+                base = os.path.dirname(os.path.abspath(a.source))
+                data = open(a.source, "rb").read()
+            else:
+                if not a.source.lower().startswith(("http://", "https://")):
+                    sys.exit("playlists can be files or http(s) links")
+                req = urllib.request.Request(a.source, headers={"User-Agent": "libmpv"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    base, data = r.geturl(), r.read(100 << 20)
+        except (OSError, ValueError) as e:
+            sys.exit(f"cannot open the playlist: {e}")
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1")
+        if "#EXT-X-" in text:  # not a channel list but one HLS stream
+            items = [{"title": os.path.basename(urllib.parse.urlsplit(a.source).path), "url":
+                      os.path.abspath(a.source) if local else a.source}]
+        else:
+            items = parse_m3u(text, base, local)
+        if not items:
+            sys.exit("no playable entries in that playlist")
+    else:
+        items = saved_channels() or sys.exit("no playlist loaded yet: tv m3u FILE|URL")
+    index = find_channel(items, a.channel) if a.channel else 0
+    save(CHANNELS, json.dumps(items))
+    save(os.path.join(CACHE, "channels.m3u"), "#EXTM3U\n" + "".join(
+        f"#EXTINF:-1,{i['title']}\n{i['url']}\n" for i in items))
+    print(index)
+    print(f"{len(items)} channels, starting with {index + 1}. {items[index]['title']}", file=sys.stderr)
+
+
+def saved_channels():
+    try:
+        return json.load(open(CHANNELS))
+    except (OSError, ValueError):
+        return []
+
+
+# ---------------------------------------------------------------- player control
+
+class Player:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(5)
+        try:
+            self.sock.connect(IPC)
+        except OSError:
+            raise LookupError("nothing is playing") from None
+        self.file = self.sock.makefile("r", encoding="utf-8", errors="replace")
+
+    def __call__(self, *command):
+        self.sock.sendall(json.dumps({"command": command, "request_id": 1}).encode() + b"\n")
+        for line in self.file:
+            reply = json.loads(line)
+            if reply.get("request_id") == 1 and "error" in reply:
+                if reply["error"] != "success":
+                    raise ValueError(reply["error"])
+                return reply.get("data")
+        raise LookupError("the player closed")
+
+    def get(self, name, default=None):
+        try:
+            return self("get_property", name)
+        except ValueError:
+            return default
+
+
+def playing_items(p):
+    items = [{"title": i.get("title") or os.path.basename(i["filename"]), "url": i["filename"],
+              "current": i.get("current", False)} for i in p.get("playlist", [])]
+    known = saved_channels()
+    if [i["url"] for i in known] == [i["url"] for i in items]:
+        for i, k in zip(items, known):
+            i["group"] = k.get("group", "")
+    return items
+
+
+def clock(sec):
+    m, s = divmod(int(sec), 60)
+    return f"{m // 60}:{m % 60:02}:{s:02}" if m >= 60 else f"{m}:{s:02}"
+
+
+def now(p):
+    items = playing_items(p)
+    pos = next((n for n, i in enumerate(items) if i["current"]), 0)
+    title = items[pos]["title"] if items else "?"
+    if title.startswith("av://"):
+        title = "test card or text"
+    parts = [f"{pos + 1}/{len(items)}  {title}" if len(items) > 1 else title]
+    if p.get("time-pos") is None:
+        parts.append("connecting")
+    elif p.get("pause"):
+        parts.append("paused")
+    if p.get("duration") and len(items) and not title.startswith("test card"):
+        parts.append(f"{clock(p.get('time-pos') or 0)} of {clock(p.get('duration'))}")
+    parts.append("muted" if p.get("mute") else f"volume {p.get('volume', 0):.0f}")
+    return ", ".join(parts)
+
+
+def number(text, what):
+    if not re.fullmatch(r"[+-]?\d+(\.\d+)?", text or ""):
+        sys.exit(f"{what}")
+    return float(text)
+
+
+def cmd_ctl(a):
+    action, arg = a.action, " ".join(a.arg)
+    if action == "channels":
+        try:
+            items = playing_items(Player())
+        except LookupError:
+            items = saved_channels()
+        if not items:
+            sys.exit("no playlist loaded yet: tv m3u FILE|URL")
+        words = arg.lower().split()
+        for n, i in enumerate(items, 1):
+            if all(w in f"{i['title']} {i.get('group', '')}".lower() for w in words):
+                group = f"  [{i['group']}]" if i.get("group") else ""
+                print(f"{'>' if i.get('current') else ' '}{n:>5}  {i['title']}{group}")
+        return
+    p = Player()
+    if action in ("next", "prev"):
+        try:
+            p(f"playlist-{action}", "weak")
+        except ValueError:
+            sys.exit("no other channel that way")
+    elif action == "goto":
+        items = playing_items(p)
+        p("playlist-play-index", find_channel(items, arg))
+    elif action in ("pause", "resume"):
+        p("set_property", "pause", action == "pause")
+    elif action in ("mute", "unmute"):
+        p("set_property", "mute", action == "mute")
+    elif action == "seek":
+        try:
+            p("seek", number(arg, "tv seek +30, -10 or a position in seconds"),
+              "relative" if arg[0] in "+-" else "absolute")
+        except ValueError:
+            sys.exit("cannot seek in this")
+    elif action == "vol":
+        value = number(arg, "tv vol 0-100, +5 or -5")
+        if arg[0] in "+-":
+            value += p.get("volume", 100)
+        p("set_property", "volume", max(0, min(100, value)))
+    if action in ("next", "prev", "goto"):
+        time.sleep(0.3)
+    if not a.quiet:
+        print(now(p))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="tv")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("sstv")
+    s.add_argument("--list", action="store_true")
+    s.add_argument("--mode", default="martin1")
+    s.add_argument("--crop", action="store_true")
+    s.add_argument("--preview")
+    s.add_argument("--out")
+    s.add_argument("image", nargs="?")
+    s.set_defaults(run=cmd_sstv)
+    s = sub.add_parser("morse")
+    s.add_argument("--freq", type=float, default=600)
+    s.add_argument("--wpm", type=float, default=15)
+    s.add_argument("--farnsworth", type=float)
+    s.add_argument("--pretty", action="store_true")
+    s.add_argument("--out")
+    s.add_argument("text")
+    s.set_defaults(run=cmd_morse)
+    s = sub.add_parser("m3u")
+    s.add_argument("source")
+    s.add_argument("channel", nargs="?")
+    s.set_defaults(run=cmd_m3u)
+    s = sub.add_parser("ctl")
+    s.add_argument("--quiet", action="store_true")
+    s.add_argument("action")
+    s.add_argument("arg", nargs=argparse.REMAINDER)
+    s.set_defaults(run=cmd_ctl)
+    a = ap.parse_args()
+    try:
+        a.run(a)
+    except LookupError as e:
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    main()

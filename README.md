@@ -1,6 +1,6 @@
 # tv-transmitter
 
-Put video, text, test cards and AirPlay on the HDMI output of a headless Linux
+Put video, IPTV playlists, text, test cards, SSTV, Morse code and AirPlay on the HDMI output of a headless Linux
 machine. Made for a home server feeding a low-power analog TV transmitter
 through an HDMI-to-analog converter, but any screen on the HDMI port works.
 No desktop is needed: it draws straight to the display, and works over SSH.
@@ -11,6 +11,9 @@ tv play -l a.mp4 b.png       # loop a playlist
 tv text "Dinner's ready"     # big centred text
 uptime | tv text             # show a command's output
 tv test                      # test card with overscan guides and a tone
+tv m3u list.m3u news         # open a playlist at a channel
+tv sstv photo.jpg            # send a picture as SSTV sound
+tv morse "CQ CQ"             # Morse code beeps
 tv airplay on                # AirPlay receiver for iPhone, iPad and Mac
 tv stop                      # back to the console
 ```
@@ -21,7 +24,7 @@ You need Linux with systemd, a kernel display driver (KMS) and, for sound,
 PipeWire or PulseAudio. On Debian or Ubuntu:
 
 ```
-sudo apt install mpv ffmpeg python3 fonts-dejavu-core
+sudo apt install mpv ffmpeg python3 python3-numpy fonts-dejavu-core
 git clone https://github.com/nethrice/tv-transmitter
 cd tv-transmitter
 ./install.sh
@@ -56,6 +59,49 @@ like an egg if the converter stretches the picture.
 
 `zone`, `plasma` and `fractal` are drawn by the CPU and use about one core each.
 
+## Playlists
+
+```
+tv m3u channels.m3u                 # a file or an http(s) link
+tv m3u https://example.com/tv.m3u "news"   # start at a channel, by name or number
+tv channels                         # list the channels; add words to search
+tv next      tv prev      tv goto 12      tv goto "news"
+tv pause     tv resume    tv seek +30     tv vol 60     tv mute     tv now
+```
+
+`tv play list.m3u` works too, and the controls also work on ordinary videos.
+`tv goto` reopens the last playlist if nothing is playing. A channel that does
+not respond is skipped. User agents and referrers set in the playlist are used.
+Bring your own playlist: none are included.
+
+## SSTV
+
+`tv sstv photo.jpg` sends a picture as slow-scan television sound, over whatever
+is on screen. Point an SSTV app's microphone at the TV to receive it.
+
+```
+tv sstv -m robot36 photo.jpg     # choose a mode
+tv sstv -p photo.jpg             # show the picture on the TV too
+tv sstv -o out.wav photo.jpg     # save the sound instead
+tv sstv --list                   # all modes, sizes and durations
+```
+
+Modes: Martin 1-4, Scottie 1-4 and DX, Robot 36 and 72, Robot black and white
+8/12/24/36, PD 50/90/120/160/180/240/290, Pasokon P3/P5/P7, Wraase SC2-120/180.
+
+The sound of a playing video is muted meanwhile, since it would spoil the
+picture; `--mix` keeps it. AirPlay sound is not muted.
+
+## Morse code
+
+```
+tv morse "CQ CQ DE TV"           # beeps, over whatever is on screen
+tv morse -f 800 -w 20 "HELLO"    # pitch in Hz (default 600), words per minute (15)
+tv morse -m text "HELLO"         # dots and dashes on the TV, no sound
+tv morse -m both -l "SOS"        # both, with the sound repeating
+tv stop sound                    # stop SSTV or Morse, keep the picture
+```
+
 ## AirPlay
 
 AirPlay uses [UxPlay](https://github.com/FDH2/UxPlay). On Debian or Ubuntu:
@@ -87,7 +133,8 @@ The display and sound output are detected automatically. To override them, edit
 - No picture on the TV: check the channel, and PAL/NTSC on the converter.
 - AirPlay needs an output that accepts 1280x720.
 - With more than one graphics card, the player picks the card itself.
-- `tests/render-cards.sh` renders every card to a file without using the display.
+- `tests/render-cards.sh` renders every card to a file, and `tests/test_helper.py`
+  checks SSTV, Morse and playlists. Neither uses the display.
 
 Tested on Debian 13 with an NVIDIA GeForce 210 (nouveau) and a MacroSilicon
 HDMI-to-analog converter. Reports from other hardware are welcome.
