@@ -7,7 +7,7 @@ BIN=$HOME/.local/bin UNITS=$HOME/.config/systemd/user CONF=$HOME/.config/tv
 if [ "${1:-}" = --uninstall ]; then
   systemctl --user disable --now tv-airplay.service 2>/dev/null || true
   systemctl --user stop tv-display.service tv-sound.service 2>/dev/null || true
-  rm -f "$BIN/tv" "$BIN/tv-airplay" "$BIN/tv-helper" "$BIN/tv-channels.lua" "$UNITS/tv-airplay.service"
+  rm -f "$BIN/tv" "$BIN/tv-airplay" "$BIN/tv-helper" "$BIN/tv-gui" "$BIN/tv-channels.lua" "$UNITS/tv-airplay.service"
   systemctl --user daemon-reload
   echo "Removed. Your settings are still in $CONF."
   exit
@@ -22,7 +22,7 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 
 mkdir -p "$BIN" "$UNITS" "$CONF"
-install -m 755 bin/tv bin/tv-airplay bin/tv-helper "$BIN/"
+install -m 755 bin/tv bin/tv-airplay bin/tv-helper bin/tv-gui "$BIN/"
 install -m 644 bin/tv-channels.lua "$BIN/"
 install -m 644 systemd/tv-airplay.service "$UNITS/"
 [ -e "$CONF/config" ] || install -m 644 config.example "$CONF/config"

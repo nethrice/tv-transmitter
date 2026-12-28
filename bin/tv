@@ -1,5 +1,6 @@
 #!/bin/bash
 # tv - show things on the HDMI output (for example an analog TV transmitter)
+#   tv gui                       all of this in a menu, for use over SSH
 #   tv play [-l] FILE|URL...     video, audio, images, streams or playlists (-l = loop)
 #   tv text "MESSAGE"            big centred text (or pipe text in)
 #   tv test [options] [TEXT]     test cards; see 'tv test --help'
@@ -12,7 +13,7 @@
 #   tv stop [sound|picture]      stop everything, or just one of them
 #   tv status | log
 #   tv display [WxH] [W:H]      HDMI resolution and screen shape for everything; or list, default
-#   tv airplay on|off|status     AirPlay receiver (pauses while tv shows something)
+#   tv airplay on|off|restart|status     AirPlay receiver (pauses while tv shows something)
 set -euo pipefail
 UNIT=tv-display
 SOUND=tv-sound
@@ -184,18 +185,20 @@ display_modes() {
 }
 cmd_display() {
   local res="" aspect="" a tmp
-  case ${1:-} in
-    "") echo "resolution $RES${TV_RESOLUTION:+ (set)}, screen shape $ASPECT${TV_ASPECT:+ (set)}"; return ;;
-    list) display_modes; return ;;
-    default) ;;
-    *) for a in "$@"; do
-         if [[ $a =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then res=$a
+  case ${1:-}$# in
+    0) echo "resolution $RES${TV_RESOLUTION:+ (set)}, screen shape $ASPECT${TV_ASPECT:+ (set)}"; return ;;
+    list1) display_modes; return ;;
+    default1) ;;
+    *) # whatever is not given keeps its setting
+       res=${TV_RESOLUTION:-} aspect=${TV_ASPECT:-}
+       for a in "$@"; do
+         if [ "$a" = default ]; then res=""
+         elif [ "$a" = auto ]; then aspect=""
+         elif [[ $a =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then res=$a
            display_modes | grep -qx "$a" || { echo "the display does not offer $a (see 'tv display list')" >&2; return 1; }
          elif [[ $a =~ ^[1-9][0-9]?:[1-9][0-9]?$ ]]; then aspect=$a
          else echo "expected a resolution like 720x480 or a shape like 4:3, not $a" >&2; return 1; fi
-       done
-       # whatever is not given keeps its setting
-       res=${res:-${TV_RESOLUTION:-}} aspect=${aspect:-${TV_ASPECT:-}} ;;
+       done ;;
   esac
   mkdir -p "$(dirname "$CONFIG")"; touch "$CONFIG"; tmp=$(mktemp "$CONFIG.XXXX")
   { grep -vE '^(TV_RESOLUTION|TV_ASPECT)=' "$CONFIG" || true
@@ -230,7 +233,7 @@ show_text() {
     --sub-font-size=$size --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
     --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=${CW}x$CH:r=2"
 }
-usage() { sed -n '2,15p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
 
 test_usage() { cat <<'H'
 tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
@@ -376,6 +379,7 @@ case $cmd in
       *) usage 1 >&2 ;;
     esac ;;
   status) systemctl --user status "$UNIT" --no-pager 2>/dev/null || echo "nothing playing" ;;
+  gui) exec "$(dirname "$HELPER")/tv-gui" ;;
   display) cmd_display "$@" ;;
   _airplay-return)
     # a moment later, so that switching pictures does not hand the screen back and
@@ -388,6 +392,7 @@ case $cmd in
     case ${1:-status} in
       on) stop; systemctl --user enable --now tv-airplay ;;
       off) systemctl --user disable --now tv-airplay ;;
+      restart) systemctl --user try-restart tv-airplay; echo "AirPlay restarted, if it was on" ;;
       status) systemctl --user status tv-airplay --no-pager || true ;;
       *) usage 1 >&2 ;;
     esac ;;

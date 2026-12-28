@@ -16,7 +16,16 @@ tv sstv photo.jpg            # send a picture as SSTV sound
 tv morse "CQ CQ"             # Morse code beeps
 tv airplay on                # AirPlay receiver for iPhone, iPad and Mac
 tv stop                      # back to the console
+tv gui                       # all of it in a menu
 ```
+
+## Menu
+
+`tv gui` opens a keyboard-driven menu in the terminal, made for use over SSH.
+Nothing of it appears on the TV. It covers every command and option: playing
+files and playlists, searching channels, test cards, SSTV, Morse, resolution,
+AirPlay, settings and logs, with live status at the top. Use the arrow keys, Tab
+and Enter; F1 lists all keys. It also shows the `tv` command each form would run.
 
 ## Install
 
@@ -159,7 +168,7 @@ The display and sound output are detected automatically. To override them, edit
   seconds. `journalctl -k` then shows driver timeouts, and a reboot is needed.
 - With more than one graphics card, the player picks the card itself.
 - `tests/render-cards.sh` renders every card to a file, and `tests/test_helper.py`
-  checks SSTV, Morse and playlists. Neither uses the display.
+  and `tests/test_gui.py` check the rest. None of them use the display.
 
 Tested on Debian 13 with an NVIDIA GeForce 210 (nouveau) and a MacroSilicon
 HDMI-to-analog converter. Reports from other hardware are welcome.
