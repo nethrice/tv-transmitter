@@ -104,6 +104,16 @@ class Config(unittest.TestCase):
             self.assertEqual(tv("airplay", "name", "").returncode, 0)
             self.assertEqual(g.read_config(), {})
 
+    def test_sound_volume(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "XDG_CONFIG_HOME": d, "XDG_CACHE_HOME": d}
+            tv = lambda *a: subprocess.run([g.TV, "sound", "vol", *a], env=env, capture_output=True, text=True)
+            for arg, result in (("150", 150), ("+10", 160), ("+90", 200), ("-10", 190), ("-500", 0), ("+08", 8), ("100", 100)):
+                self.assertEqual(tv(arg).stdout, f"sound-only volume: {result}%\n", arg)
+                self.assertEqual(tv().stdout, f"sound-only volume: {result}%\n", arg)
+            for bad in ("201", "x", "", "1.5", "-", "9999", "$(id)"):
+                self.assertEqual(tv(bad).returncode, 1, bad)
+
     def test_write(self):
         with tempfile.TemporaryDirectory() as d:
             g.CONFIG = d + "/tv/config"

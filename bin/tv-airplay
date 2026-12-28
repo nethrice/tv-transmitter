@@ -10,7 +10,7 @@ with Scrypted), set AIRPLAY_MDNS_CONTAINER: a private D-Bus socket is then
 relayed into the container through `docker exec`. If the relay drops (container
 restarted or updated) we exit and systemd restarts us.
 """
-import glob, hashlib, os, re, signal, socket, subprocess, sys, threading, time
+import glob, hashlib, os, re, shutil, signal, socket, subprocess, sys, threading, time
 from fractions import Fraction
 
 CONTAINER = os.environ.get("AIRPLAY_MDNS_CONTAINER", "")
@@ -56,7 +56,8 @@ def audio_sink():
         m = re.search(r"pulse/[^']*hdmi[^']*", out)
         dev = m and m.group(0)
     if dev and dev.startswith("pulse/"):
-        return "pulsesink device=" + dev[len("pulse/"):]
+        # always set the volume: otherwise the sound server restores the other receiver's
+        return f"pulsesink volume={(volume() / 100) ** 3:.4f} device=" + dev[len("pulse/"):]
     return "autoaudiosink"
 
 def relay():
@@ -93,19 +94,35 @@ def connected():
                     return True
     return False
 
-def solo():
+def setting(key):
     """Read every time, so that changing it does not interrupt the sound."""
     try:
-        return re.search(r"^AIRPLAY_SOUND_SOLO=[\"']?1", open(CONFIG).read(), re.M) is not None
+        m = re.search(rf"^{key}=[\"']?(\d+)", open(CONFIG).read(), re.M)
     except OSError:
-        return False
+        m = None
+    return int(m[1]) if m else None
+
+def volume():
+    """Percent; above 100 is louder than the phone's own full volume."""
+    v = setting("AIRPLAY_SOUND_VOLUME") if SOUND_ONLY else None
+    return 100 if v is None else min(v, 200)
+
+def follow_volume(started_at):
+    """Apply volume changes at once. A new stream begins at the old volume, so keep applying."""
+    changed = False
+    while True:
+        v = volume()
+        changed = changed or v != started_at
+        if changed and connected():
+            subprocess.run(["wpctl", "set-volume", "-p", str(ux.pid), f"{v}%"], capture_output=True)
+        time.sleep(1)
 
 def mute_others():
     """While a phone is connected and AIRPLAY_SOUND_SOLO is set, mute whatever tv is playing."""
     muted = None
     while True:
         player = None
-        if solo() and connected():
+        if setting("AIRPLAY_SOUND_SOLO") == 1 and connected():
             player = subprocess.run(["systemctl", "--user", "show", "-P", "InvocationID", "tv-display"],
                                     capture_output=True, text=True).stdout.strip() or None
         if player != muted:  # only on a change, so 'tv unmute' still works
@@ -127,6 +144,7 @@ if CONTAINER:
     threading.Thread(target=relay, daemon=True).start()
     env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={SOCK}"
 
+start_volume = volume()
 command = ["uxplay", "-n", NAME, "-nh", "-p", str(PORT), "-nohold", "-as", audio_sink()]
 if SOUND_ONLY:
     command += ["-m", device_id(), "-vs", "0"]
@@ -144,5 +162,7 @@ else:
 ux = subprocess.Popen(command, env=env)
 if SOUND_ONLY:
     threading.Thread(target=mute_others, daemon=True).start()
+    if shutil.which("wpctl"):
+        threading.Thread(target=follow_volume, args=(start_volume,), daemon=True).start()
 signal.signal(signal.SIGTERM, lambda *_: ux.terminate())
 sys.exit(ux.wait() and 1)

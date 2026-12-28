@@ -13,6 +13,9 @@
 #AIRPLAY_SOUND_NAME="TV Sound"
 #AIRPLAY_SOUND_SOLO=1
 
+# Volume of the sound-only receiver, 0-200 (100 is normal)
+#AIRPLAY_SOUND_VOLUME=150
+
 # Docker container whose avahi should announce AirPlay, if one already owns mDNS
 #AIRPLAY_MDNS_CONTAINER=scrypted
 

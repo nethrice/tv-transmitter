@@ -380,6 +380,9 @@ def sections():
                    state=lambda s: "on" if s["enabled"][1] else "off"),
             Text("AIRPLAY_SOUND_NAME", "  Name", "Enter renames it", conf.get("AIRPLAY_SOUND_NAME", ""), "TV Sound",
                  action=lambda app, f: app.run(["sound", "name", f.value])),
+            Button("  Volume", None, "left and right; 100% is normal, up to 200%",
+                   less=tv("sound", "vol", "-10"), more=tv("sound", "vol", "+10"),
+                   state=lambda s: f"{s['sound_volume']}%"),
             Button("  Other sounds", lambda app: app.run(["sound", "mix" if app.state["solo"] else "solo"]),
                    "while a phone is connected: play them too, or mute what tv is playing",
                    state=lambda s: "muted" if s["solo"] else "play too"),
@@ -454,7 +457,7 @@ class App:
         self.top = 0
         self.output = ["Welcome. F1 shows the keys."]
         self.busy = ""
-        self.state = {"now": "", "paused": False, "muted": False, "units": [""] * 4, "enabled": [False, False], "solo": False, "volume": None, "time": None}
+        self.state = {"now": "", "paused": False, "muted": False, "units": [""] * 4, "enabled": [False, False], "solo": False, "sound_volume": "100", "volume": None, "time": None}
         self.search, self.channel_row, self.channels, self.matches = Text("search", "Search"), 0, [], []
         self.quit = threading.Event()
         utf8 = "utf" in (locale.getpreferredencoding(False) or "").lower()
@@ -478,6 +481,7 @@ class App:
             units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-airplay-sound").split()
             new = {"now": "", "paused": False, "muted": False, "volume": None, "time": None,
                    "units": (units + [""] * 4)[:4], "solo": read_config().get("AIRPLAY_SOUND_SOLO") == "1",
+                   "sound_volume": read_config().get("AIRPLAY_SOUND_VOLUME", "100"),
                    "enabled": [u == "enabled" for u in
                                output_of("systemctl", "--user", "is-enabled", "tv-airplay", "tv-airplay-sound").split() + [""] * 2][:2]}
             if new["units"][0] == "active":
@@ -617,7 +621,7 @@ class App:
             attr = curses.A_REVERSE if here else 0
             if isinstance(f, Button) and f.state:
                 self.put(y, 16, f.label, curses.A_BOLD, 17)
-                self.put(y, 34, f"[ {f.state(self.state)} ]", attr | curses.A_BOLD)
+                self.put(y, 34, (f"< {f.state(self.state)} >" if f.less else f"[ {f.state(self.state)} ]"), attr | curses.A_BOLD)
                 continue
             if isinstance(f, Button):
                 label = f.label

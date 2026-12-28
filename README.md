@@ -145,10 +145,14 @@ tv sound on
 tv play -l picture.png       # keep a picture on the TV
 tv sound mix                 # other sounds play too (default)
 tv sound solo                # mute what tv is playing while a phone is connected
+tv sound vol 150             # louder: 0-200, 100 is normal; also +10 and -10
 ```
 
 Use it for music, podcasts, radio or anything else with sound. On the phone, tap
 the AirPlay button in the player and pick **TV Sound**.
+Volume changes apply within a second or two (this needs WirePlumber; elsewhere,
+after `tv sound restart`). Above 100 it can distort if the HDMI output itself is
+already near full volume.
 Do not use Screen Mirroring for this. It uses ports 7200-7202.
 
 ### Names

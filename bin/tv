@@ -17,6 +17,7 @@
 #   tv sound on|off|restart|status       sound-only AirPlay, alongside any picture
 #   tv airplay|sound name NAME   rename the device shown on phones
 #   tv sound mix | solo          play other sounds too, or mute them while a phone is connected
+#   tv sound vol 0-200           louder or quieter than normal (100); also +10, -10
 set -euo pipefail
 UNIT=tv-display
 SOUND=tv-sound
@@ -193,6 +194,17 @@ set_config() {
   chmod 644 "$tmp"; mv "$tmp" "$CONFIG"
 }
 # rename_device UNIT PORT KEY DEFAULT OTHER_NAME [NAME]: an empty name goes back to the default
+sound_volume() {
+  local old=${AIRPLAY_SOUND_VOLUME:-100} new pid
+  [ $# -gt 0 ] || { echo "sound-only volume: $old%"; return; }
+  [[ $1 =~ ^[-+]?[0-9]{1,3}$ ]] || { echo "the volume is 0-200, or a change like +10" >&2; return 1; }
+  case $1 in [-+]*) new=$((old ${1:0:1} 10#${1:1})) ;; *) new=$((10#$1)) ;; esac
+  case $1 in [-+]*) new=$((new < 0 ? 0 : new > 200 ? 200 : new)) ;; esac
+  [ "$new" -le 200 ] || { echo "the volume is 0-200, or a change like +10" >&2; return 1; }
+  # a running receiver notices this by itself, without disconnecting the phone
+  if [ "$new" = 100 ]; then set_config AIRPLAY_SOUND_VOLUME=; else set_config AIRPLAY_SOUND_VOLUME="$new"; fi
+  echo "sound-only volume: $new%"
+}
 rename_device() {
   local unit=$1 port=$2 key=$3 default=$4 other=$5 name
   if [ $# -lt 6 ]; then echo "${!key:-$default}"; return; fi
@@ -263,7 +275,7 @@ show_text() {
     --sub-font-size=$size --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
     --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=${CW}x$CH:r=2"
 }
-usage() { sed -n '2,19p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
 
 test_usage() { cat <<'H'
 tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
@@ -416,10 +428,12 @@ case $cmd in
         echo "On your phone, choose \"${AIRPLAY_SOUND_NAME:-TV Sound}\" as the AirPlay speaker." ;;
       off) systemctl --user disable --now tv-airplay-sound ;;
       restart) systemctl --user try-restart tv-airplay-sound; echo "restarted, if it was on" ;;
+      vol) shift; sound_volume "$@" ;;
       mix) set_config AIRPLAY_SOUND_SOLO=; echo "the phone and other sounds play together" ;;
       solo) set_config AIRPLAY_SOUND_SOLO=1; echo "what tv is playing is muted while a phone is connected" ;;
       status) systemctl --user status tv-airplay-sound --no-pager || true
-        echo "other sounds: $([ "${AIRPLAY_SOUND_SOLO:-}" = 1 ] && echo "muted while a phone is connected" || echo "play together with the phone")" ;;
+        echo "other sounds: $([ "${AIRPLAY_SOUND_SOLO:-}" = 1 ] && echo "muted while a phone is connected" || echo "play together with the phone")"
+        sound_volume ;;
       *) usage 1 >&2 ;;
     esac ;;
   gui) exec "$(dirname "$HELPER")/tv-gui" ;;
