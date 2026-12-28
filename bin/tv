@@ -1,0 +1,191 @@
+#!/bin/bash
+# tv - show things on the HDMI output (for example an analog TV transmitter)
+#   tv play [-l] FILE|URL...   video, audio, images or streams (-l = loop)
+#   tv text "MESSAGE"          big centred text (or pipe text in)
+#   tv test [options] [TEXT]   test cards; see 'tv test --help'
+#   tv stop | status | log
+#   tv airplay on|off|status  AirPlay receiver (pauses while tv shows something)
+set -euo pipefail
+UNIT=tv-display
+CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/tv/config
+# shellcheck disable=SC1090
+[ ! -f "$CONFIG" ] || . "$CONFIG"
+DIR=${XDG_CACHE_HOME:-$HOME/.cache}/tv
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+mkdir -p "$DIR"
+
+# first HDMI sound output, unless TV_AUDIO is set in the config
+audio_device() {
+  local d=${TV_AUDIO:-}
+  [ -n "$d" ] || d=$(mpv --no-config --audio-device=help 2>/dev/null | grep -oE "pulse/[^']*hdmi[^']*" | head -1) || true
+  echo "${d:-auto}"
+}
+stop() {
+  systemctl --user stop "$UNIT" 2>/dev/null || true
+  systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+}
+show() {
+  local audio; audio=$(audio_device)
+  stop
+  : > "$DIR/mpv.log"
+  # vo=sdl on KMS: unlike vo=drm it also works on drivers without DRM atomic support
+  systemd-run --user --quiet --collect --unit="$UNIT" --working-directory="$PWD" \
+    -p Conflicts=tv-airplay.service -p After=tv-airplay.service \
+    -p ExecStopPost="/bin/sh -c 'systemctl --user -q is-enabled tv-airplay && systemctl --user --no-block start tv-airplay'" \
+    --setenv=SDL_VIDEODRIVER=kmsdrm -- \
+    mpv --no-config --no-terminal --log-file="$DIR/mpv.log" --msg-level=all=warn \
+    --vo=sdl --fs --profile=fast \
+    --hwdec=no --audio-device="$audio" --no-input-terminal "$@"
+  for _ in {1..20}; do
+    sleep 0.25
+    systemctl --user is-active --quiet "$UNIT" || break
+    if grep -q 'cplayer\] VO: \[sdl\]' "$DIR/mpv.log"; then echo "on air"; return; fi
+  done
+  if systemctl --user is-active --quiet "$UNIT"; then
+    echo "playing, but no picture (audio-only, or video output failed: see 'tv log')" >&2
+  else
+    echo "player exited (finished or failed); log:" >&2; grep -E '\]\[[wef]\]' "$DIR/mpv.log" | tail -5 >&2; return 1; fi
+}
+usage() { sed -n '2,7p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+
+test_usage() { cat <<'H'
+tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
+
+  -c, --card NAME    still:   bars (default) smpte pal grid ramp color:NAME
+                     moving:  classic motion zone plasma noise life fractal bounce
+                     timing:  sync (flash and beep together, once a second)
+                     or a path to your own image or video (loops)
+  -s, --sound MODE   short (2s tone, default) | on (constant tone) | beep | off
+  -t, --time SECS    stop by itself after SECS (default: stay until 'tv stop')
+  -v, --volume N     0-100
+  -k, --clock        add a running clock
+  -g, --guides       add overscan boxes and circle (on by default for bars)
+  -G, --no-guides    leave them off
+  -n, --dry-run      print the ffmpeg filter graph instead of showing it
+H
+}
+# sets GRAPH (video), AUDIOSRC and TESTOPTS from the arguments
+test_build() {
+  local card=bars sound=short secs="" clock=0 guides="" text src size longest pos
+  text=$(hostname); TESTOPTS=(); AUDIOSRC=""
+  local words=() given=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -c|--card|-s|--sound|-t|--time|-v|--volume)
+        [ $# -ge 2 ] || { echo "$1 needs a value" >&2; return 1; } ;;&
+      -c|--card) card=$2; shift ;;
+      -s|--sound) sound=$2; shift ;;
+      -t|--time) secs=$2; shift
+        [[ $secs =~ ^[0-9]+$ && $secs -gt 0 ]] || { echo "--time needs whole seconds" >&2; return 1; } ;;
+      -v|--volume) shift
+        [[ $1 =~ ^[0-9]+$ && $1 -le 100 ]] || { echo "--volume needs 0-100" >&2; return 1; }
+        TESTOPTS+=(--volume="$1") ;;
+      -k|--clock) clock=1 ;;
+      -g|--guides) guides=1 ;;
+      -G|--no-guides) guides=0 ;;
+      -n|--dry-run) DRYRUN=1 ;;
+      --) shift; words+=("$@"); given=1; break ;;
+      -?*) echo "unknown option: $1 (see 'tv test --help')" >&2; return 1 ;;
+      *) words+=("$1"); given=1 ;;
+    esac
+    shift
+  done
+  if [ $given = 1 ]; then text="${words[*]}"; text=${text//\\n/$'\n'}; fi
+
+  local z=s=1280x720
+  case $card in
+    bars)    src="smptehdbars=$z:r=2"; guides=${guides:-1} ;;
+    smpte)   src="smptebars=$z:r=2" ;;
+    pal)     src="pal75bars=$z:r=2" ;;
+    grid)    src="color=black:$z:r=2,drawgrid=w=80:h=80:t=2:c=white" ;;
+    ramp)    src="gradients=$z:r=2:c0=black:c1=white:n=2:x0=0:y0=0:x1=1279:y1=0:speed=0.00001" ;;
+    color:*) [[ ${card#color:} =~ ^[A-Za-z0-9]+$ ]] || { echo "bad colour" >&2; return 1; }
+             src="color=${card#color:}:$z:r=2" ;;
+    classic) src="testsrc=$z:r=30" ;;
+    motion)  src="testsrc2=$z:r=30" ;;
+    zone)    src="zoneplate=s=640x360:r=20:kx2=200:ky2=200:kt=15,scale=1280:720" ;;
+    plasma)  src="gradients=s=320x180:r=20:n=5:speed=0.03:c0=red:c1=blue:c2=lime:c3=magenta:c4=yellow,scale=1280:720" ;;
+    noise)   src="color=gray:s=426x240:r=20,format=yuv420p,noise=c0s=100:c0f=t,format=gray,scale=1280:720:flags=neighbor" ;;
+    life)    src="life=s=160x90:r=10:mold=10:ratio=0.3:life_color=lime:death_color=0x203060:mold_color=0x101030,scale=1280:720:flags=neighbor" ;;
+    fractal) src="mandelbrot=s=640x360:r=15,scale=1280:720" ;;
+    bounce)  src="color=0x101840:$z:r=30" ;;
+    sync)    src="color=black:$z:r=30,drawbox=w=iw:h=ih:c=white:t=fill:enable='lt(mod(t,1),0.1)'"
+             [ "$sound" = off ] || sound=beep ;;
+    *) [ -f "$card" ] || { echo "no such card or file: $card (see 'tv test --help')" >&2; return 1; }
+       # fixed name, so odd characters in the path never reach the filter parser
+       ln -sfn "$(realpath -- "$card")" "$DIR/custom"
+       case $(ffprobe -v error -show_entries format=format_name -of csv=p=0 "$DIR/custom") in
+         "") echo "not a picture or video: $card" >&2; return 1 ;;
+         *_pipe|image2) src="movie=$DIR/custom,loop=-1:1,setpts=N/2/TB,fps=2" ;;
+         *) src="movie=$DIR/custom:loop=0,setpts=N/FRAME_RATE/TB" ;;
+       esac
+       src+=",scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:-1:-1,setsar=1" ;;
+  esac
+
+  case $sound in
+    short) AUDIOSRC="sine=f=440:d=2,apad" ;;
+    on)    AUDIOSRC="sine=f=440" ;;
+    beep)  AUDIOSRC="aevalsrc='0.2*sin(2*PI*1000*t)*lt(mod(t,1),0.1)':s=48000" ;;
+    off)   ;;
+    *) echo "--sound is short, on, beep or off" >&2; return 1 ;;
+  esac
+
+  GRAPH="$src,format=bgr0"
+  if [ "${guides:-0}" = 1 ]; then
+    [ -s "$DIR/guides.png" ] || ffmpeg -v error -y -f lavfi -i color=black@0:s=1280x720,format=rgba -frames:v 1 -update 1 -vf "
+      geq=r=255:g=255:b=255:a='if(lt(abs(hypot(X-640,Y-360)-250),3),255,0)',
+      drawbox=x=2:y=2:w=1276:h=716:c=red:t=4:replace=1,
+      drawbox=x=64:y=36:w=1152:h=648:c=yellow:t=4:replace=1,
+      drawbox=x=128:y=72:w=1024:h=576:c=lime:t=4:replace=1" "$DIR/guides.png"
+    GRAPH="movie=$DIR/guides.png[g];$GRAPH[b];[b][g]overlay=format=rgb,format=bgr0"
+  fi
+  if [ -n "$text" ]; then
+    text=$(printf '%s\n' "$text" | fold -s -w 24 | sed 's/ *$//')
+    printf '%s' "$text" > "$DIR/test.txt"
+    longest=$(awk '{ if (length($0)>m) m=length($0) } END { print m+0 }' <<< "$text")
+    size=$(( 1000 * 100 / (72 * (longest > 0 ? longest : 1)) )); [ $size -le 80 ] || size=80
+    pos="x=(w-tw)/2:y=(h-th)/2"
+    [ "$card" != bounce ] || pos="x='64+abs(mod(t*170,2*(w-tw-128))-(w-tw-128))':y='36+abs(mod(t*110,2*(h-th-72))-(h-th-72))'"
+    GRAPH+=",drawtext=font='DejaVu Sans':textfile=$DIR/test.txt:expansion=none:text_align=C:fontsize=$size:fontcolor=white:box=1:boxcolor=black:boxborderw=16:$pos"
+  fi
+  if [ $clock = 1 ]; then
+    printf '%s' '%{localtime:%H\:%M\:%S}' > "$DIR/clock.txt"
+    GRAPH+=",drawtext=font='DejaVu Sans Mono':textfile=$DIR/clock.txt:fontsize=56:fontcolor=white:box=1:boxcolor=black:boxborderw=10:x=(w-tw)/2:y=h-160"
+  fi
+  [ -z "$secs" ] || TESTOPTS+=(--length="$secs")
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+  play)
+    loop=()
+    if [ "${1:-}" = -l ]; then loop=(--loop-playlist=inf); shift; fi
+    [ $# -gt 0 ] || usage 1
+    show "${loop[@]}" --image-display-duration=10 -- "$@" ;;
+  text)
+    if [ $# -gt 0 ]; then msg="$*"; else msg=$(cat); fi
+    # blank lines would end an SRT cue, so pad them
+    { printf '1\n00:00:00,000 --> 99:00:00,000\n'
+      printf '%s\n' "$msg" | sed 's/^[[:space:]]*$/\xc2\xa0/'; } > "$DIR/text.srt"
+    show --sub-file="$DIR/text.srt" --sub-font="DejaVu Sans" --sub-bold=yes \
+      --sub-font-size=80 --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
+      --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=1280x720:r=2" ;;
+  test)
+    case ${1:-} in -h|--help|list) test_usage; exit ;; esac
+    DRYRUN=0; test_build "$@" || exit 1
+    [ $DRYRUN = 0 ] || { printf '%s\n' "$GRAPH"; exit; }
+    if [ -n "$AUDIOSRC" ]; then TESTOPTS+=(--audio-file="av://lavfi:$AUDIOSRC"); else TESTOPTS+=(--audio=no); fi
+    show "${TESTOPTS[@]}" -- "av://lavfi:$GRAPH" ;;
+  stop) stop; echo "off (back to console)" ;;
+  status) systemctl --user status "$UNIT" --no-pager 2>/dev/null || echo "nothing playing" ;;
+  airplay)
+    case ${1:-status} in
+      on) stop; systemctl --user enable --now tv-airplay ;;
+      off) systemctl --user disable --now tv-airplay ;;
+      status) systemctl --user status tv-airplay --no-pager || true ;;
+      *) usage 1 >&2 ;;
+    esac ;;
+  log) cat "$DIR/mpv.log" ;;
+  help|-h|--help) usage ;;
+  *) usage 1 >&2 ;;
+esac

@@ -1,0 +1,13 @@
+# ~/.config/tv/config - everything here is optional. Plain KEY=value lines only.
+
+# Sound output, as listed by: mpv --audio-device=help   (default: first HDMI output)
+#TV_AUDIO=pulse/alsa_output.pci-0000_01_00.1.hdmi-stereo
+
+# Display output for AirPlay, as named in /sys/class/drm   (default: the connected one)
+#TV_CONNECTOR=HDMI-A-1
+
+# Name shown on Apple devices
+#AIRPLAY_NAME="TV Transmitter"
+
+# Docker container whose avahi should announce AirPlay, if one already owns mDNS
+#AIRPLAY_MDNS_CONTAINER=scrypted

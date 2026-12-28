@@ -1,0 +1,15 @@
+[Unit]
+Description=AirPlay receiver on the TV output
+After=pipewire-pulse.socket wireplumber.service
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=-%h/.config/tv/config
+ExecStart=%h/.local/bin/tv-airplay
+SuccessExitStatus=1
+Restart=always
+RestartSec=5
+TimeoutStopSec=8
+
+[Install]
+WantedBy=default.target

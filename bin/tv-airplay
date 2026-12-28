@@ -1,0 +1,86 @@
+#!/usr/bin/python3 -I
+"""AirPlay receiver on the HDMI output. Run by tv-airplay.service (user unit).
+
+UxPlay announces itself through avahi. Normally that is the host's avahi-daemon.
+If mDNS on the host belongs to an avahi inside a Docker container instead (as
+with Scrypted), set AIRPLAY_MDNS_CONTAINER: a private D-Bus socket is then
+relayed into the container through `docker exec`. If the relay drops (container
+restarted or updated) we exit and systemd restarts us.
+"""
+import glob, os, re, signal, socket, subprocess, sys, threading
+
+CONTAINER = os.environ.get("AIRPLAY_MDNS_CONTAINER", "")
+NAME = os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
+SOCK = os.environ["XDG_RUNTIME_DIR"] + "/tv-airplay-bus"
+RELAY = r'''
+import os,socket,threading
+s=socket.socket(socket.AF_UNIX); s.connect("/run/dbus/system_bus_socket")
+def up():
+    while (d:=os.read(0,65536)): s.sendall(d)
+    os._exit(0)
+threading.Thread(target=up,daemon=True).start()
+while (d:=s.recv(65536)):
+    while d: d=d[os.write(1,d):]
+os._exit(0)
+'''
+
+def docker(*a, **k):
+    return subprocess.Popen(["docker", "exec", "-i", "-u", str(os.getuid()), CONTAINER, *a], **k)
+
+def connector():
+    """DRM id of the connected output; TV_CONNECTOR (e.g. HDMI-A-1) picks one."""
+    want = os.environ.get("TV_CONNECTOR")
+    found = []
+    for path in sorted(glob.glob("/sys/class/drm/card*-*")):
+        name = os.path.basename(path).split("-", 1)[1]
+        if want and name != want:
+            continue
+        if want or open(path + "/status").read().strip() == "connected":
+            found.append(("HDMI" not in name, name, open(path + "/connector_id").read().strip()))
+    if not found:
+        sys.exit("no connected display output found")
+    return min(found)[2]
+
+def audio_sink():
+    dev = os.environ.get("TV_AUDIO")
+    if not dev:
+        out = subprocess.run(["mpv", "--no-config", "--audio-device=help"], capture_output=True, text=True).stdout
+        m = re.search(r"pulse/[^']*hdmi[^']*", out)
+        dev = m and m.group(0)
+    if dev and dev.startswith("pulse/"):
+        return "pulsesink device=" + dev[len("pulse/"):]
+    return "autoaudiosink"
+
+def relay():
+    while True:
+        c, _ = srv.accept()
+        p = docker("python3", "-c", RELAY, stdin=c, stdout=c)
+        c.close()
+        threading.Thread(target=watch, args=(p,), daemon=True).start()
+
+def watch(p):
+    p.wait()
+    print("discovery connection closed, restarting", flush=True)
+    ux.terminate()
+
+env = dict(os.environ)
+if CONTAINER:
+    if docker("test", "-S", "/run/dbus/system_bus_socket").wait():
+        sys.exit(f"discovery service in container {CONTAINER!r} is not ready; will retry")
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(SOCK)
+    os.chmod(SOCK, 0o600)
+    srv.listen(4)
+    threading.Thread(target=relay, daemon=True).start()
+    env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={SOCK}"
+
+ux = subprocess.Popen(
+    ["uxplay", "-n", NAME, "-nh", "-p", "7100", "-s", "1280x720@30", "-fps", "30", "-nohold", "-avdec",
+     "-vc", "videoconvert ! videoscale add-borders=true ! video/x-raw,width=1280,height=720,pixel-aspect-ratio=1/1",
+     "-vs", f"kmssink connector-id={connector()} force-modesetting=true",
+     "-as", audio_sink()],
+    env=env)
+signal.signal(signal.SIGTERM, lambda *_: ux.terminate())
+sys.exit(ux.wait() and 1)
