@@ -91,6 +91,31 @@ class Morse(unittest.TestCase):
             spectrum = np.abs(np.fft.rfft(x))
             self.assertAlmostEqual(np.argmax(spectrum) * h.RATE / len(x), hz, delta=8)
 
+    def test_flash_matches_audio(self):
+        for wpm, farnsworth in ((6, None), (20, 8)):
+            words = h.morse_words("SOS TV 5")
+            audio = samples(h.morse_audio(words, 600, wpm, farnsworth))
+            flashes = h.morse_flashes(words, wpm, farnsworth)
+            self.assertAlmostEqual(sum(s for _, s in flashes), len(audio) / h.RATE, 2)
+            t = 0
+            for on, sec in flashes:
+                mid = int((t + sec / 2) * h.RATE)
+                self.assertEqual(np.abs(audio[mid - 100:mid + 100]).max() > 5000, on)
+                t += sec
+
+    def test_flash_video(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = d + "/x.mkv"
+            h.write_flash_video(f, h.morse_flashes(h.morse_words("SOS"), 6, None), 6, None)
+            raw = h.subprocess.run(["ffmpeg", "-v", "error", "-i", f, "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                                   capture_output=True).stdout
+        frames = np.frombuffer(raw, np.uint8).reshape(-1, 36 * 64)
+        self.assertTrue((frames.min(1) == frames.max(1)).all())
+        self.assertEqual(set(frames[:, 0]), {0, 255})
+        edges = np.flatnonzero(np.diff(frames[:, 0].astype(int)))
+        runs = np.diff(edges)
+        self.assertEqual("".join("-" if r == 18 else "." if r == 6 else "?" for r in runs[::2]), "...---...")
+
     def test_farnsworth_speed(self):
         x = samples(h.morse_audio(h.morse_words("PARIS " * 10), 600, 20, 10))
         self.assertAlmostEqual(len(x) / h.RATE, 60, delta=1)

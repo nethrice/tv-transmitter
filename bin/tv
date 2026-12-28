@@ -4,7 +4,7 @@
 #   tv text "MESSAGE"            big centred text (or pipe text in)
 #   tv test [options] [TEXT]     test cards; see 'tv test --help'
 #   tv sstv [options] IMAGE      send a picture as SSTV sound; see 'tv sstv --help'
-#   tv morse [options] TEXT      Morse code as sound, text or both; see 'tv morse --help'
+#   tv morse [options] TEXT      Morse code as sound, flashes or both; see 'tv morse --help'
 #   tv m3u FILE|URL [CHANNEL]    open a playlist, at a channel number or name
 #   tv channels [SEARCH]         list its channels
 #   tv next | prev | goto CHANNEL
@@ -89,14 +89,16 @@ H
 morse_usage() { cat <<'H'
 tv morse [options] TEXT      <SK> style prosigns are supported; text can be piped in
 
-  -m, --mode MODE    sound (default) | text (dots and dashes on the TV) | both
+  -m, --mode MODE    sound (default) | flash (screen flashes white on black) | both
   -f, --freq HZ      pitch of the beeps, 100-10000 (default 600)
-  -w, --wpm N        speed in words per minute (default 15)
+  -w, --wpm N        speed in words per minute (default 15, or 6 when flashing:
+                     faster than 7 is over 3 flashes a second, which can
+                     trigger seizures in people with photosensitive epilepsy)
       --farnsworth N lower overall speed: normal characters, longer gaps
-  -l, --loop         repeat until 'tv stop sound'
+  -l, --loop         repeat until 'tv stop'
   -v, --volume N     0-100
-      --solo         mute the sound of what is playing meanwhile
-  -o, --output FILE  save a WAV file instead of playing it
+      --solo         mute the sound of what is playing meanwhile (sound mode)
+  -o, --output FILE  save a file instead: WAV for sound, MKV when flashing
 H
 }
 cmd_sstv() {
@@ -126,14 +128,14 @@ cmd_sstv() {
   echo "sending $info"
 }
 cmd_morse() {
-  local mode=sound freq=600 wpm=15 farns=() loop=0 vol="" mute=0 out="" words=() text code pretty
+  local mode=sound freq=600 wpm="" speed=() loop=0 vol="" mute=0 out="" words=() text code file
   while [ $# -gt 0 ]; do
     case $1 in
       -h|--help) morse_usage; return ;;
       -m|--mode) need $# "$1"; mode=$2; shift ;;
       -f|--freq) need $# "$1"; freq=$2; shift ;;
       -w|--wpm) need $# "$1"; wpm=$2; shift ;;
-      --farnsworth) need $# "$1"; farns=(--farnsworth="$2"); shift ;;
+      --farnsworth) need $# "$1"; speed+=(--farnsworth="$2"); shift ;;
       -l|--loop) loop=1 ;;
       -v|--volume) need $# "$1"; check_volume "$2"; vol=$2; shift ;;
       --solo) mute=1 ;;
@@ -144,18 +146,17 @@ cmd_morse() {
     esac
     shift
   done
-  case $mode in sound|text|both) ;; *) echo "--mode is sound, text or both" >&2; return 1 ;; esac
+  case $mode in sound|flash|both) ;; text) mode=flash ;; *) echo "--mode is sound, flash or both" >&2; return 1 ;; esac
   if [ ${#words[@]} -gt 0 ]; then text="${words[*]}"; elif [ ! -t 0 ]; then text=$(cat); else morse_usage >&2; return 1; fi
-  [ -n "$out" ] || [ "$mode" = text ] || stop "$SOUND"
-  local wav=(); [ "$mode" = text ] && [ -z "$out" ] || wav=(--out="${out:-$DIR/morse.wav}")
-  code=$("$HELPER" morse --freq="$freq" --wpm="$wpm" "${farns[@]}" "${wav[@]}" -- "$text") || return 1
+  [ -n "$out" ] || stop "$SOUND"
+  [ -z "$wpm" ] || speed+=(--wpm="$wpm")
+  file=$DIR/morse.wav; [ "$mode" = sound ] || file=$DIR/morse.mkv
+  code=$("$HELPER" morse --mode="$mode" --freq="$freq" "${speed[@]}" --out="${out:-$file}" -- "$text") || return 1
   echo "$code"
   if [ -n "$out" ]; then echo "saved to $out"; return; fi
-  if [ "$mode" != sound ]; then
-    pretty=$("$HELPER" morse --pretty -- "$text" 2>/dev/null)
-    show_text "$text"$'\n\n'"$pretty" || return 1
-  fi
-  [ "$mode" = text ] || play_sound "$DIR/morse.wav" $loop "$vol" $mute
+  if [ "$mode" = sound ]; then play_sound "$file" $loop "$vol" $mute; return; fi
+  local opts=(); [ $loop = 0 ] || opts+=(--loop-file=inf); [ -z "$vol" ] || opts+=(--volume="$vol")
+  show "${opts[@]}" -- "$file"
 }
 # opens a playlist; an empty source means the last one
 open_m3u() {

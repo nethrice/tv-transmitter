@@ -97,10 +97,14 @@ picture; `--mix` keeps it. AirPlay sound is not muted.
 ```
 tv morse "CQ CQ DE TV"           # beeps, over whatever is on screen
 tv morse -f 800 -w 20 "HELLO"    # pitch in Hz (default 600), words per minute (15)
-tv morse -m text "HELLO"         # dots and dashes on the TV, no sound
-tv morse -m both -l "SOS"        # both, with the sound repeating
-tv stop sound                    # stop SSTV or Morse, keep the picture
+tv morse -m flash "HELLO"        # the screen flashes white on black, no sound
+tv morse -m both -l "SOS"        # flashes and beeps together, repeating
+tv stop sound                    # stop SSTV or Morse beeps, keep the picture
 ```
+
+**Flashing lights can trigger seizures in people with photosensitive epilepsy.**
+Flashing therefore defaults to 6 words per minute, which stays under 3 flashes a
+second. `-w` can go faster; `tv` warns when it passes that limit.
 
 ## AirPlay
 

@@ -244,7 +244,7 @@ def morse_words(text):
 def morse_audio(words, hz, wpm, farnsworth):
     unit = 1.2 / wpm
     # Farnsworth: characters at full speed, longer gaps so the overall speed is lower
-    gap = unit if not farnsworth else (60 / farnsworth - 31 * unit) / 19
+    gap = morse_gap(wpm, farnsworth)
     ramp = min(0.005, unit / 4)
 
     def tone(sec):
@@ -270,19 +270,69 @@ def morse_audio(words, hz, wpm, farnsworth):
     yield quiet(max(0.25, 7 * gap))
 
 
+def morse_gap(wpm, farnsworth):
+    unit = 1.2 / wpm
+    return unit if not farnsworth else (60 / farnsworth - 31 * unit) / 19
+
+
+def morse_flashes(words, wpm, farnsworth):
+    """[(on, seconds), ...] with the same timing as morse_audio."""
+    unit, gap = 1.2 / wpm, morse_gap(wpm, farnsworth)
+    out = [(False, 0.25)]
+    for i, word in enumerate(words):
+        if i:
+            out.append((False, 7 * gap))
+        for j, code in enumerate(word):
+            if j:
+                out.append((False, 3 * gap))
+            for k, c in enumerate(code):
+                if k:
+                    out.append((False, unit))
+                out.append((True, unit if c == "." else 3 * unit))
+    return out + [(False, max(0.25, 7 * gap))]
+
+
+def write_flash_video(path, flashes, wpm, wav):
+    """Full-screen black and white video, with the beeps in the same file if wav is given."""
+    unit = 1.2 / wpm
+    fps = max(1, int(unit * 30 + 1e-6)) / unit  # a dot is a whole number of frames, so all dots look alike
+    size = 64 * 36
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x36", "-r", f"{fps:.6f}",
+           "-i", "-", *(["-i", "file:" + wav, "-c:a", "pcm_s16le"] if wav else []),
+           "-c:v", "ffv1", "-f", "matroska", "file:" + path]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    end, done = 0.0, 0
+    for on, sec in flashes:
+        end += sec
+        n = int(end * fps + 0.5 + 1e-6) - done  # exact halves always round up
+        done += n
+        p.stdin.write((b"\xff" if on else b"\0") * size * n)
+    p.stdin.close()
+    if p.wait():
+        sys.exit("could not make the video")
+
+
 def cmd_morse(a):
+    flash = a.mode != "sound"
+    wpm = a.wpm or (6 if flash else 15)
     if not 100 <= a.freq <= 10000:
         sys.exit("--freq must be 100 to 10000 Hz")
-    if not 1 <= a.wpm <= 100:
-        sys.exit("--wpm must be 1 to 100")
-    if a.farnsworth and not 1 <= a.farnsworth <= a.wpm:
+    if not 1 <= wpm <= (30 if flash else 100):
+        sys.exit(f"--wpm must be 1 to {30 if flash else 100}" + (" when flashing" if flash else ""))
+    if a.farnsworth and not 1 <= a.farnsworth <= wpm:
         sys.exit("--farnsworth must be between 1 and the --wpm speed")
     words = morse_words(a.text)
-    if a.out:
-        write_wav(a.out, morse_audio(words, a.freq, a.wpm, a.farnsworth))
-    look = {".": "●", "-": "▬"}
-    print(" / ".join("   ".join("\u202f".join(look[c] for c in code) for code in w) for w in words) if a.pretty
-          else " / ".join(" ".join(w) for w in words))
+    wav = a.out if not flash else a.out + ".wav" if a.mode == "both" else None
+    if wav:
+        write_wav(wav, morse_audio(words, a.freq, wpm, a.farnsworth))
+    if flash:
+        write_flash_video(a.out, morse_flashes(words, wpm, a.farnsworth), wpm, wav)
+        if wav:
+            os.remove(wav)
+        if 1.2 / wpm * 2 < 1 / 3:
+            print("warning: this flashes more than 3 times a second, which can trigger seizures in some people",
+                  file=sys.stderr)
+    print(" / ".join(" ".join(w) for w in words))
 
 
 # ---------------------------------------------------------------- playlists
@@ -514,10 +564,10 @@ def main():
     s.set_defaults(run=cmd_sstv)
     s = sub.add_parser("morse")
     s.add_argument("--freq", type=float, default=600)
-    s.add_argument("--wpm", type=float, default=15)
+    s.add_argument("--wpm", type=float)
     s.add_argument("--farnsworth", type=float)
-    s.add_argument("--pretty", action="store_true")
-    s.add_argument("--out")
+    s.add_argument("--mode", choices=("sound", "flash", "both"), default="sound")
+    s.add_argument("--out", required=True)
     s.add_argument("text")
     s.set_defaults(run=cmd_morse)
     s = sub.add_parser("m3u")
