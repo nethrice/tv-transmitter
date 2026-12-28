@@ -97,8 +97,8 @@ class Config(unittest.TestCase):
             self.assertEqual(g.read_config(), {"AIRPLAY_NAME": "Café TV & more"})
             self.assertEqual(tv("airplay", "name").stdout, "Café TV & more\n")
             for bad in ("$(id)", "a`b", 'a"b', "a'b", "a\\b", "a\nb", "x" * 51, "Café TV & more"):
-                self.assertEqual(tv("music", "name", bad).returncode, 1, bad)
-            self.assertEqual(tv("music", "name", "TV Transmitter").returncode, 0)
+                self.assertEqual(tv("sound", "name", bad).returncode, 1, bad)
+            self.assertEqual(tv("sound", "name", "TV Transmitter").returncode, 0)
             self.assertEqual(tv("airplay", "name", "").returncode, 1)
             tv("music", "name", "")
             self.assertEqual(tv("airplay", "name", "").returncode, 0)

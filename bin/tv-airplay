@@ -15,7 +15,7 @@ from fractions import Fraction
 
 CONTAINER = os.environ.get("AIRPLAY_MDNS_CONTAINER", "")
 MUSIC = "--music" in sys.argv[1:]
-NAME = os.environ.get("MUSIC_NAME") or "TV Music" if MUSIC else os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
+NAME = os.environ.get("MUSIC_NAME") or "TV Sound" if MUSIC else os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
 PORT = 7200 if MUSIC else 7100  # and the two after it
 SOCK = os.environ["XDG_RUNTIME_DIR"] + ("/tv-music-bus" if MUSIC else "/tv-airplay-bus")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "tv", "config")
@@ -94,7 +94,7 @@ def connected():
     return False
 
 def solo():
-    """Read every time, so that changing it does not interrupt the music."""
+    """Read every time, so that changing it does not interrupt the sound."""
     try:
         return re.search(r"^TV_MUSIC_SOLO=[\"']?1", open(CONFIG).read(), re.M) is not None
     except OSError:

@@ -14,9 +14,9 @@
 #   tv status | log
 #   tv display [WxH] [W:H]      HDMI resolution and screen shape for everything; or list, default
 #   tv airplay on|off|restart|status     AirPlay receiver (pauses while tv shows something)
-#   tv music on|off|restart|status       sound-only AirPlay, alongside any picture
-#   tv airplay|music name NAME   rename the device shown on phones
-#   tv music mix | solo          play other sounds too, or mute them while a phone is connected
+#   tv sound on|off|restart|status       sound-only AirPlay, alongside any picture
+#   tv airplay|sound name NAME   rename the device shown on phones
+#   tv sound mix | solo          play other sounds too, or mute them while a phone is connected
 set -euo pipefail
 UNIT=tv-display
 SOUND=tv-sound
@@ -147,7 +147,7 @@ cmd_sstv() {
   play_sound "$DIR/sstv.wav" $loop "$vol" $mute
   echo "sending $info"
   if ss -tnH state established '( sport >= :7200 and sport <= :7202 )' 2>/dev/null | grep -q .; then
-    echo "note: a phone is connected to TV Music; music playing now can spoil the received picture" >&2
+    echo "note: a phone is connected to ${MUSIC_NAME:-TV Sound}; anything it plays now can spoil the received picture" >&2
   fi
 }
 cmd_morse() {
@@ -409,14 +409,14 @@ case $cmd in
       *) usage 1 >&2 ;;
     esac ;;
   status) systemctl --user status "$UNIT" --no-pager 2>/dev/null || echo "nothing playing" ;;
-  music)
+  sound|music)  # it was called music at first
     case ${1:-status} in
-      name) shift; rename_device tv-music 7200 MUSIC_NAME "TV Music" "${AIRPLAY_NAME:-TV Transmitter}" "$@" ;;
+      name) shift; rename_device tv-music 7200 MUSIC_NAME "TV Sound" "${AIRPLAY_NAME:-TV Transmitter}" "$@" ;;
       on) systemctl --user enable --now tv-music
-        echo "On your phone, choose \"${MUSIC_NAME:-TV Music}\" as the AirPlay speaker." ;;
+        echo "On your phone, choose \"${MUSIC_NAME:-TV Sound}\" as the AirPlay speaker." ;;
       off) systemctl --user disable --now tv-music ;;
       restart) systemctl --user try-restart tv-music; echo "restarted, if it was on" ;;
-      mix) set_config TV_MUSIC_SOLO=; echo "phone music and other sounds play together" ;;
+      mix) set_config TV_MUSIC_SOLO=; echo "the phone and other sounds play together" ;;
       solo) set_config TV_MUSIC_SOLO=1; echo "what tv is playing is muted while a phone is connected" ;;
       status) systemctl --user status tv-music --no-pager || true
         echo "other sounds: $([ "${TV_MUSIC_SOLO:-}" = 1 ] && echo "muted while a phone is connected" || echo "play together with the phone")" ;;
@@ -433,7 +433,7 @@ case $cmd in
     fi ;;
   airplay)
     case ${1:-status} in
-      name) shift; rename_device tv-airplay 7100 AIRPLAY_NAME "TV Transmitter" "${MUSIC_NAME:-TV Music}" "$@" ;;
+      name) shift; rename_device tv-airplay 7100 AIRPLAY_NAME "TV Transmitter" "${MUSIC_NAME:-TV Sound}" "$@" ;;
       on) stop; systemctl --user enable --now tv-airplay ;;
       off) systemctl --user disable --now tv-airplay ;;
       restart) systemctl --user try-restart tv-airplay; echo "AirPlay restarted, if it was on" ;;

@@ -376,15 +376,15 @@ def sections():
                  action=lambda app, f: app.run(["airplay", "name", f.value])),
             Button("  Restart", tv("airplay", "restart"), "disconnects anyone mirroring"),
             Button("  Details", lambda app: app.view("Screen mirroring", TV, "airplay", "status")),
-            Button("Music only", lambda app: app.switch("music"), "plays alongside any picture",
+            Button("Sound only", lambda app: app.switch("sound"), "plays alongside any picture",
                    state=lambda s: "on" if s["enabled"][1] else "off"),
-            Text("MUSIC_NAME", "  Name", "Enter renames it", conf.get("MUSIC_NAME", ""), "TV Music",
-                 action=lambda app, f: app.run(["music", "name", f.value])),
-            Button("  Other sounds", lambda app: app.run(["music", "mix" if app.state["solo"] else "solo"]),
+            Text("MUSIC_NAME", "  Name", "Enter renames it", conf.get("MUSIC_NAME", ""), "TV Sound",
+                 action=lambda app, f: app.run(["sound", "name", f.value])),
+            Button("  Other sounds", lambda app: app.run(["sound", "mix" if app.state["solo"] else "solo"]),
                    "while a phone is connected: play them too, or mute what tv is playing",
                    state=lambda s: "muted" if s["solo"] else "play too"),
-            Button("  Restart", tv("music", "restart"), "disconnects the phone"),
-            Button("  Details", lambda app: app.view("Music only", TV, "music", "status")),
+            Button("  Restart", tv("sound", "restart"), "disconnects the phone"),
+            Button("  Details", lambda app: app.view("Sound only", TV, "sound", "status")),
         ]),
         Section("Settings", "Saved for all tv commands", [
             Choice("TV_AUDIO", "Sound output", audio_devices, conf.get("TV_AUDIO", "")),
@@ -396,9 +396,9 @@ def sections():
         Section("Logs", "What happened", [
             Button("Status", lambda app: app.view("Status", TV, "status")),
             Button("Picture log", lambda app: app.view("Picture log", TV, "log")),
-            Button("SSTV / Morse log", lambda app: app.view("Sound log", "cat", os.path.join(helper.CACHE, "sound.log"))),
-            Button("Music log", lambda app: app.view("Music log", "journalctl", "--user", "-u", "tv-music", "-n", "300",
-                                                     "--no-pager", "-o", "short-iso")),
+            Button("SSTV / Morse log", lambda app: app.view("SSTV / Morse log", "cat", os.path.join(helper.CACHE, "sound.log"))),
+            Button("Sound only log", lambda app: app.view("Sound only log", "journalctl", "--user", "-u", "tv-music", "-n", "300",
+                                                          "--no-pager", "-o", "short-iso")),
             Button("AirPlay log", lambda app: app.view("AirPlay log", "journalctl", "--user", "-u", "tv-airplay", "-n", "300",
                                                        "--no-pager", "-o", "short-iso")),
         ]),
@@ -540,7 +540,7 @@ class App:
         self.run(["goto", n] if same else ["m3u", "", n])
 
     def switch(self, device):
-        on = self.state["enabled"][device == "music"]
+        on = self.state["enabled"][device == "sound"]
         self.run([device, "off" if on else "on"])
 
     def save_settings(self):
@@ -576,10 +576,10 @@ class App:
         s, bold, dim = self.state, curses.A_BOLD, curses.A_DIM
         self.put(0, 1, "tv", bold | self.color[1])
         x = 5
-        for name, unit in zip(("picture", "sound", "AirPlay", "music"), s["units"]):
+        for name, unit in zip(("picture", "SSTV/Morse", "AirPlay", "sound only"), s["units"]):
             on = unit == "active"
             self.put(0, x, f"{name} {'on' if on else 'off'}", self.color[2] | bold if on else dim)
-            x += len(name) + 7
+            x += len(name) + 6
         self.put(1, 1, s["now"] or ("ready for AirPlay" if s["units"][2] == "active" else "nothing is playing"))
         self.put(2, 0, "─" * w if self.encoding == "utf-8" else "-" * w, dim)
 
