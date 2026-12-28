@@ -15,6 +15,7 @@
 #   tv display [WxH] [W:H]      HDMI resolution and screen shape for everything; or list, default
 #   tv airplay on|off|restart|status     AirPlay receiver (pauses while tv shows something)
 #   tv music on|off|restart|status       sound-only AirPlay, alongside any picture
+#   tv airplay|music name NAME   rename the device shown on phones
 #   tv music mix | solo          play other sounds too, or mute them while a phone is connected
 set -euo pipefail
 UNIT=tv-display
@@ -191,6 +192,23 @@ set_config() {
   done
   chmod 644 "$tmp"; mv "$tmp" "$CONFIG"
 }
+# rename_device UNIT PORT KEY DEFAULT OTHER_NAME [NAME]: an empty name goes back to the default
+rename_device() {
+  local unit=$1 port=$2 key=$3 default=$4 other=$5 name
+  if [ $# -lt 6 ]; then echo "${!key:-$default}"; return; fi
+  name=$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' <<< "${*:6}")
+  # the settings file is read by both bash and systemd, so refuse what they would interpret
+  if [[ $name = *[\"\'\`\$\\]* || $name = *[[:cntrl:]]* ]]; then
+    echo "a name cannot contain these characters: \" ' \` \$ \\" >&2; return 1; fi
+  [ "$(printf %s "$name" | wc -c)" -le 50 ] || { echo "that name is too long" >&2; return 1; }
+  [ "${name:-$default}" != "$other" ] || { echo "the other device already has that name" >&2; return 1; }
+  set_config "$key=${name:+\"$name\"}"
+  echo "now called: ${name:-$default}"
+  systemctl --user -q is-active "$unit" || return 0
+  if ss -tnH state established "( sport >= :$port and sport <= :$((port + 2)) )" 2>/dev/null | grep -q .; then
+    echo "Someone is connected, so the new name appears after the next restart."
+  else systemctl --user restart "$unit"; fi
+}
 display_modes() {
   local c
   for c in /sys/class/drm/card*-*; do
@@ -245,7 +263,7 @@ show_text() {
     --sub-font-size=$size --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
     --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=${CW}x$CH:r=2"
 }
-usage() { sed -n '2,18p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
 
 test_usage() { cat <<'H'
 tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
@@ -393,6 +411,7 @@ case $cmd in
   status) systemctl --user status "$UNIT" --no-pager 2>/dev/null || echo "nothing playing" ;;
   music)
     case ${1:-status} in
+      name) shift; rename_device tv-music 7200 MUSIC_NAME "TV Music" "${AIRPLAY_NAME:-TV Transmitter}" "$@" ;;
       on) systemctl --user enable --now tv-music
         echo "On your phone, choose \"${MUSIC_NAME:-TV Music}\" as the AirPlay speaker." ;;
       off) systemctl --user disable --now tv-music ;;
@@ -414,6 +433,7 @@ case $cmd in
     fi ;;
   airplay)
     case ${1:-status} in
+      name) shift; rename_device tv-airplay 7100 AIRPLAY_NAME "TV Transmitter" "${MUSIC_NAME:-TV Music}" "$@" ;;
       on) stop; systemctl --user enable --now tv-airplay ;;
       off) systemctl --user disable --now tv-airplay ;;
       restart) systemctl --user try-restart tv-airplay; echo "AirPlay restarted, if it was on" ;;

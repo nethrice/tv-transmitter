@@ -35,9 +35,10 @@ class Field:
 class Text(Field):
     typing = True
 
-    def __init__(self, key, label, hint="", value="", empty="", path=None, show=None):
+    def __init__(self, key, label, hint="", value="", empty="", path=None, show=None, action=None):
         super().__init__(key, label, hint, show)
         self.value, self.empty, self.path, self.pos = value, empty, path, len(value)
+        self.action = action
 
     def set(self, value):
         self.value, self.pos = value, len(value)
@@ -99,9 +100,10 @@ class Toggle(Field):
 class Button(Field):
     """action: a function of the app, or None to run the command built by the section"""
 
-    def __init__(self, label, action=None, hint="", key="", less=None, more=None):
+    def __init__(self, label, action=None, hint="", key="", less=None, more=None, state=None):
         super().__init__(key, label, hint)
         self.action, self.less, self.more = action, less, more
+        self.state = state  # shows a live value next to the label
 
 
 class Section:
@@ -367,25 +369,26 @@ def sections():
                  show=lambda v: v["shape"] == "other"),
             Button("Apply"),
         ], build_display),
-        Section("AirPlay", "Mirror an iPhone, iPad or Mac", [
-            Button("Turn on", tv("airplay", "on"), "also starts with the server; replaces what is on the TV"),
-            Button("Turn off", tv("airplay", "off")),
-            Button("Restart", tv("airplay", "restart"), "after changing settings; disconnects anyone mirroring"),
-            Button("Details", lambda app: app.view("AirPlay", TV, "airplay", "status")),
-        ]),
-        Section("Music", "Play music from a phone alongside any picture", [
-            Button("Turn on", tv("music", "on"), "also starts with the server; never touches the screen"),
-            Button("Turn off", tv("music", "off")),
-            Button("Mix with other sounds", tv("music", "mix"), "everything plays together"),
-            Button("Mute other sounds", tv("music", "solo"), "mutes what tv plays while a phone is connected"),
-            Button("Restart", tv("music", "restart"), "after changing settings; disconnects the phone"),
-            Button("Details", lambda app: app.view("Music", TV, "music", "status")),
+        Section("AirPlay", "Two devices for iPhone, iPad and Mac", [
+            Button("Screen mirroring", lambda app: app.switch("airplay"), "shows the phone's screen; gives way to tv pictures",
+                   state=lambda s: "on" if s["enabled"][0] else "off"),
+            Text("AIRPLAY_NAME", "  Name", "Enter renames it", conf.get("AIRPLAY_NAME", ""), "TV Transmitter",
+                 action=lambda app, f: app.run(["airplay", "name", f.value])),
+            Button("  Restart", tv("airplay", "restart"), "disconnects anyone mirroring"),
+            Button("  Details", lambda app: app.view("Screen mirroring", TV, "airplay", "status")),
+            Button("Music only", lambda app: app.switch("music"), "plays alongside any picture",
+                   state=lambda s: "on" if s["enabled"][1] else "off"),
+            Text("MUSIC_NAME", "  Name", "Enter renames it", conf.get("MUSIC_NAME", ""), "TV Music",
+                 action=lambda app, f: app.run(["music", "name", f.value])),
+            Button("  Other sounds", lambda app: app.run(["music", "mix" if app.state["solo"] else "solo"]),
+                   "while a phone is connected: play them too, or mute what tv is playing",
+                   state=lambda s: "muted" if s["solo"] else "play too"),
+            Button("  Restart", tv("music", "restart"), "disconnects the phone"),
+            Button("  Details", lambda app: app.view("Music only", TV, "music", "status")),
         ]),
         Section("Settings", "Saved for all tv commands", [
             Choice("TV_AUDIO", "Sound output", audio_devices, conf.get("TV_AUDIO", "")),
             Choice("TV_CONNECTOR", "Video output", connectors, conf.get("TV_CONNECTOR", ""), "for AirPlay and the resolution list"),
-            Text("AIRPLAY_NAME", "AirPlay name", "shown on Apple devices", conf.get("AIRPLAY_NAME", ""), "TV Transmitter"),
-            Text("MUSIC_NAME", "Music name", "the sound-only device", conf.get("MUSIC_NAME", ""), "TV Music"),
             Text("AIRPLAY_MDNS_CONTAINER", "mDNS container", "Docker container that announces AirPlay",
                  conf.get("AIRPLAY_MDNS_CONTAINER", ""), "none, use this machine"),
             Button("Save", lambda app: app.save_settings()),
@@ -451,7 +454,7 @@ class App:
         self.top = 0
         self.output = ["Welcome. F1 shows the keys."]
         self.busy = ""
-        self.state = {"now": "", "paused": False, "muted": False, "units": [""] * 4, "volume": None, "time": None}
+        self.state = {"now": "", "paused": False, "muted": False, "units": [""] * 4, "enabled": [False, False], "solo": False, "volume": None, "time": None}
         self.search, self.channel_row, self.channels, self.matches = Text("search", "Search"), 0, [], []
         self.quit = threading.Event()
         utf8 = "utf" in (locale.getpreferredencoding(False) or "").lower()
@@ -474,7 +477,9 @@ class App:
         while not self.quit.is_set():
             units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-music").split()
             new = {"now": "", "paused": False, "muted": False, "volume": None, "time": None,
-                   "units": (units + [""] * 4)[:4]}
+                   "units": (units + [""] * 4)[:4], "solo": read_config().get("TV_MUSIC_SOLO") == "1",
+                   "enabled": [u == "enabled" for u in
+                               output_of("systemctl", "--user", "is-enabled", "tv-airplay", "tv-music").split() + [""] * 2][:2]}
             if new["units"][0] == "active":
                 try:
                     p = helper.Player()
@@ -534,10 +539,14 @@ class App:
             same = False
         self.run(["goto", n] if same else ["m3u", "", n])
 
+    def switch(self, device):
+        on = self.state["enabled"][device == "music"]
+        self.run([device, "off" if on else "on"])
+
     def save_settings(self):
         try:
             write_config({k: v.strip() for k, v in self.section.values().items()})
-            self.output = ["Saved. Used from the next command; for AirPlay or Music, choose Restart there."]
+            self.output = ["Saved. Used from the next command; for AirPlay, choose Restart there."]
         except (ValueError, OSError) as e:
             self.output = [f"Not saved: {e}"]
 
@@ -606,13 +615,19 @@ class App:
         for n, f in enumerate(fields[self.top:self.top + room], self.top):
             y, here = y0 + n - self.top, self.in_form and n == self.row
             attr = curses.A_REVERSE if here else 0
+            if isinstance(f, Button) and f.state:
+                self.put(y, 16, f.label, curses.A_BOLD, 17)
+                self.put(y, 34, f"[ {f.state(self.state)} ]", attr | curses.A_BOLD)
+                continue
             if isinstance(f, Button):
                 label = f.label
                 if f.key == "vol" and self.state["volume"] is not None:
                     label += f"  {self.state['volume']:.0f}"
                 if f.key == "seek" and self.state["time"] is not None:
                     label += f"  {helper.clock(self.state['time'])}"
-                self.put(y, 16, f"< {label} >" if f.less else f"[ {label} ]", attr | curses.A_BOLD)
+                indent = len(label) - len(label.lstrip())
+                label = label.lstrip()
+                self.put(y, 16 + indent, f"< {label} >" if f.less else f"[ {label} ]", attr | curses.A_BOLD)
                 continue
             self.put(y, 16, f.label, curses.A_BOLD if here else 0, 17)
             if isinstance(f, Toggle):
@@ -766,6 +781,8 @@ class App:
     def press(self, f):
         if isinstance(f, Button):
             f.action(self) if f.action else None if f.less else self.submit()
+        elif isinstance(f, Text) and f.action:
+            f.action(self, f)
         elif isinstance(f, Toggle):
             f.value = not f.value
         elif isinstance(f, Choice):

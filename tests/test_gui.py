@@ -63,7 +63,7 @@ class Forms(unittest.TestCase):
 class Keys(unittest.TestCase):
     def test_typing_stays_in_its_field(self):
         """Fields that appear or disappear while typing must not move the cursor."""
-        for name in ("SSTV", "Morse", "Test card", "Display"):
+        for name in ("SSTV", "Morse", "Test card", "Display", "AirPlay"):
             app = g.App.__new__(g.App)
             app.sections, app.in_form = [s for s in g.sections() if s.name == name], True
             app.menu = app.row = 0
@@ -84,6 +84,26 @@ class Keys(unittest.TestCase):
 
 
 class Config(unittest.TestCase):
+    def test_rename(self):
+        """Names set by tv are read back the same, and unsafe ones are refused."""
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(d + "/bin")
+            open(d + "/bin/systemctl", "w").write("#!/bin/sh\nexit 1\n")
+            os.chmod(d + "/bin/systemctl", 0o755)
+            env = {**os.environ, "XDG_CONFIG_HOME": d, "XDG_CACHE_HOME": d, "PATH": d + "/bin:" + os.environ["PATH"]}
+            tv = lambda *a: subprocess.run([g.TV, *a], env=env, capture_output=True, text=True)
+            g.CONFIG = d + "/tv/config"
+            self.assertEqual(tv("airplay", "name", " Café TV & more ").returncode, 0)
+            self.assertEqual(g.read_config(), {"AIRPLAY_NAME": "Café TV & more"})
+            self.assertEqual(tv("airplay", "name").stdout, "Café TV & more\n")
+            for bad in ("$(id)", "a`b", 'a"b', "a'b", "a\\b", "a\nb", "x" * 51, "Café TV & more"):
+                self.assertEqual(tv("music", "name", bad).returncode, 1, bad)
+            self.assertEqual(tv("music", "name", "TV Transmitter").returncode, 0)
+            self.assertEqual(tv("airplay", "name", "").returncode, 1)
+            tv("music", "name", "")
+            self.assertEqual(tv("airplay", "name", "").returncode, 0)
+            self.assertEqual(g.read_config(), {})
+
     def test_write(self):
         with tempfile.TemporaryDirectory() as d:
             g.CONFIG = d + "/tv/config"

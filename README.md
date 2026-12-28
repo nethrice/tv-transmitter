@@ -150,6 +150,14 @@ tv music solo                # mute what tv is playing while a phone is connecte
 On the phone, tap the AirPlay button in the music player and pick **TV Music**.
 Do not use Screen Mirroring for this. It uses ports 7200-7202.
 
+### Names
+
+```
+tv airplay name "Living room TV"    # the mirroring device
+tv music name "Living room music"   # the sound-only device
+tv music name ""                    # back to the default name
+```
+
 ## Resolution and screen shape
 
 One setting changes the HDMI signal for everything: video, cards, text, Morse
