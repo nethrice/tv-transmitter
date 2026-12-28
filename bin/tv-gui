@@ -373,10 +373,19 @@ def sections():
             Button("Restart", tv("airplay", "restart"), "after changing settings; disconnects anyone mirroring"),
             Button("Details", lambda app: app.view("AirPlay", TV, "airplay", "status")),
         ]),
+        Section("Music", "Play music from a phone alongside any picture", [
+            Button("Turn on", tv("music", "on"), "also starts with the server; never touches the screen"),
+            Button("Turn off", tv("music", "off")),
+            Button("Mix with other sounds", tv("music", "mix"), "everything plays together"),
+            Button("Mute other sounds", tv("music", "solo"), "mutes what tv plays while a phone is connected"),
+            Button("Restart", tv("music", "restart"), "after changing settings; disconnects the phone"),
+            Button("Details", lambda app: app.view("Music", TV, "music", "status")),
+        ]),
         Section("Settings", "Saved for all tv commands", [
             Choice("TV_AUDIO", "Sound output", audio_devices, conf.get("TV_AUDIO", "")),
             Choice("TV_CONNECTOR", "Video output", connectors, conf.get("TV_CONNECTOR", ""), "for AirPlay and the resolution list"),
             Text("AIRPLAY_NAME", "AirPlay name", "shown on Apple devices", conf.get("AIRPLAY_NAME", ""), "TV Transmitter"),
+            Text("MUSIC_NAME", "Music name", "the sound-only device", conf.get("MUSIC_NAME", ""), "TV Music"),
             Text("AIRPLAY_MDNS_CONTAINER", "mDNS container", "Docker container that announces AirPlay",
                  conf.get("AIRPLAY_MDNS_CONTAINER", ""), "none, use this machine"),
             Button("Save", lambda app: app.save_settings()),
@@ -385,6 +394,8 @@ def sections():
             Button("Status", lambda app: app.view("Status", TV, "status")),
             Button("Picture log", lambda app: app.view("Picture log", TV, "log")),
             Button("SSTV / Morse log", lambda app: app.view("Sound log", "cat", os.path.join(helper.CACHE, "sound.log"))),
+            Button("Music log", lambda app: app.view("Music log", "journalctl", "--user", "-u", "tv-music", "-n", "300",
+                                                     "--no-pager", "-o", "short-iso")),
             Button("AirPlay log", lambda app: app.view("AirPlay log", "journalctl", "--user", "-u", "tv-airplay", "-n", "300",
                                                        "--no-pager", "-o", "short-iso")),
         ]),
@@ -440,7 +451,7 @@ class App:
         self.top = 0
         self.output = ["Welcome. F1 shows the keys."]
         self.busy = ""
-        self.state = {"now": "", "paused": False, "muted": False, "units": ["", "", ""], "volume": None, "time": None}
+        self.state = {"now": "", "paused": False, "muted": False, "units": [""] * 4, "volume": None, "time": None}
         self.search, self.channel_row, self.channels, self.matches = Text("search", "Search"), 0, [], []
         self.quit = threading.Event()
         utf8 = "utf" in (locale.getpreferredencoding(False) or "").lower()
@@ -461,9 +472,9 @@ class App:
 
     def poll(self):
         while not self.quit.is_set():
-            units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay").split()
+            units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-music").split()
             new = {"now": "", "paused": False, "muted": False, "volume": None, "time": None,
-                   "units": (units + [""] * 3)[:3]}
+                   "units": (units + [""] * 4)[:4]}
             if new["units"][0] == "active":
                 try:
                     p = helper.Player()
@@ -526,7 +537,7 @@ class App:
     def save_settings(self):
         try:
             write_config({k: v.strip() for k, v in self.section.values().items()})
-            self.output = ["Saved. Used from the next command; for AirPlay, choose AirPlay > Restart."]
+            self.output = ["Saved. Used from the next command; for AirPlay or Music, choose Restart there."]
         except (ValueError, OSError) as e:
             self.output = [f"Not saved: {e}"]
 
@@ -556,7 +567,7 @@ class App:
         s, bold, dim = self.state, curses.A_BOLD, curses.A_DIM
         self.put(0, 1, "tv", bold | self.color[1])
         x = 5
-        for name, unit in zip(("picture", "sound", "AirPlay"), s["units"]):
+        for name, unit in zip(("picture", "sound", "AirPlay", "music"), s["units"]):
             on = unit == "active"
             self.put(0, x, f"{name} {'on' if on else 'off'}", self.color[2] | bold if on else dim)
             x += len(name) + 7

@@ -1,18 +1,25 @@
 #!/usr/bin/python3 -I
 """AirPlay receiver on the HDMI output. Run by tv-airplay.service (user unit).
 
+With --music it is a second, sound-only receiver (tv-music.service). That one
+never opens the display, so pictures and other sounds carry on alongside it.
+
 UxPlay announces itself through avahi. Normally that is the host's avahi-daemon.
 If mDNS on the host belongs to an avahi inside a Docker container instead (as
 with Scrypted), set AIRPLAY_MDNS_CONTAINER: a private D-Bus socket is then
 relayed into the container through `docker exec`. If the relay drops (container
 restarted or updated) we exit and systemd restarts us.
 """
-import glob, os, re, signal, socket, subprocess, sys, threading
+import glob, hashlib, os, re, signal, socket, subprocess, sys, threading, time
 from fractions import Fraction
 
 CONTAINER = os.environ.get("AIRPLAY_MDNS_CONTAINER", "")
-NAME = os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
-SOCK = os.environ["XDG_RUNTIME_DIR"] + "/tv-airplay-bus"
+MUSIC = "--music" in sys.argv[1:]
+NAME = os.environ.get("MUSIC_NAME") or "TV Music" if MUSIC else os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
+PORT = 7200 if MUSIC else 7100  # and the two after it
+SOCK = os.environ["XDG_RUNTIME_DIR"] + ("/tv-music-bus" if MUSIC else "/tv-airplay-bus")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "tv", "config")
+HELPER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tv-helper")
 RELAY = r'''
 import os,socket,threading
 s=socket.socket(socket.AF_UNIX); s.connect("/run/dbus/system_bus_socket")
@@ -71,6 +78,42 @@ AW, AH = map(int, aspect.split(":"))
 par = Fraction(AW * H, AH * W)  # shape of one HDMI pixel on the screen
 canvas = f"{720 * AW // AH // 2 * 2}x720"
 
+def device_id():
+    """A second receiver needs its own hardware address; keep it the same between starts."""
+    digest = hashlib.sha256(b"tv-music" + open("/etc/machine-id", "rb").read()).digest()
+    return ":".join(f"{b:02x}" for b in (0x02, *digest[:5]))
+
+def connected():
+    """Is a phone connected? State 01 in /proc/net/tcp is an established connection."""
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with open(name) as f:
+            for line in f.readlines()[1:]:
+                local, _, state = line.split()[1:4]
+                if state == "01" and PORT <= int(local.rsplit(":", 1)[1], 16) <= PORT + 2:
+                    return True
+    return False
+
+def solo():
+    """Read every time, so that changing it does not interrupt the music."""
+    try:
+        return re.search(r"^TV_MUSIC_SOLO=[\"']?1", open(CONFIG).read(), re.M) is not None
+    except OSError:
+        return False
+
+def mute_others():
+    """While a phone is connected and TV_MUSIC_SOLO is set, mute whatever tv is playing."""
+    muted = None
+    while True:
+        player = None
+        if solo() and connected():
+            player = subprocess.run(["systemctl", "--user", "show", "-P", "InvocationID", "tv-display"],
+                                    capture_output=True, text=True).stdout.strip() or None
+        if player != muted:  # only on a change, so 'tv unmute' still works
+            action = "mute" if player else "unmute"
+            if subprocess.run([HELPER, "ctl", "--quiet", action], capture_output=True).returncode == 0 or not player:
+                muted = player
+        time.sleep(1)
+
 env = dict(os.environ)
 if CONTAINER:
     if docker("test", "-S", "/run/dbus/system_bus_socket").wait():
@@ -84,17 +127,22 @@ if CONTAINER:
     threading.Thread(target=relay, daemon=True).start()
     env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={SOCK}"
 
-ux = subprocess.Popen(
-    ["uxplay", "-n", NAME, "-nh", "-p", "7100", "-s", canvas + "@30", "-fps", "30", "-nohold", "-avdec",
-     # fit to the screen's shape, then relabel the pixels as square so the sink leaves them alone
-     # (the relabelling only negotiates when the pixel format is fixed)
-     "-vc", "videoconvert ! videoscale add-borders=true ! "
-            f"video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio={par.numerator}/{par.denominator} ! "
-            "capssetter caps=video/x-raw,pixel-aspect-ratio=1/1",
-     # UxPlay adds a scaler here; without fixed caps after it, it picks a size of its own
-     "-vs", f"capsfilter caps=video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio=1/1 ! "
-            f"kmssink connector-id={connector()} force-modesetting=true",
-     "-as", audio_sink()],
-    env=env)
+command = ["uxplay", "-n", NAME, "-nh", "-p", str(PORT), "-nohold", "-as", audio_sink()]
+if MUSIC:
+    command += ["-m", device_id(), "-vs", "0"]
+else:
+    command += [
+        "-s", canvas + "@30", "-fps", "30", "-avdec",
+        # fit to the screen's shape, then relabel the pixels as square so the sink leaves them alone
+        # (the relabelling only negotiates when the pixel format is fixed)
+        "-vc", "videoconvert ! videoscale add-borders=true ! "
+               f"video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio={par.numerator}/{par.denominator} ! "
+               "capssetter caps=video/x-raw,pixel-aspect-ratio=1/1",
+        # UxPlay adds a scaler here; without fixed caps after it, it picks a size of its own
+        "-vs", f"capsfilter caps=video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio=1/1 ! "
+               f"kmssink connector-id={connector()} force-modesetting=true"]
+ux = subprocess.Popen(command, env=env)
+if MUSIC:
+    threading.Thread(target=mute_others, daemon=True).start()
 signal.signal(signal.SIGTERM, lambda *_: ux.terminate())
 sys.exit(ux.wait() and 1)

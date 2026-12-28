@@ -135,6 +135,21 @@ AirPlay, and it comes back when they finish.
   leave the host's avahi off and set `AIRPLAY_MDNS_CONTAINER`. The container
   needs Python 3, and your user needs access to Docker.
 
+### Music from a phone
+
+`tv music on` adds a second, sound-only AirPlay device called **TV Music**. It
+never touches the screen, so a picture, video or test card stays up meanwhile.
+
+```
+tv music on
+tv play -l picture.png       # keep a picture on the TV
+tv music mix                 # other sounds play too (default)
+tv music solo                # mute what tv is playing while a phone is connected
+```
+
+On the phone, tap the AirPlay button in the music player and pick **TV Music**.
+Do not use Screen Mirroring for this. It uses ports 7200-7202.
+
 ## Resolution and screen shape
 
 One setting changes the HDMI signal for everything: video, cards, text, Morse

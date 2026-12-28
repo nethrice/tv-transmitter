@@ -14,6 +14,8 @@
 #   tv status | log
 #   tv display [WxH] [W:H]      HDMI resolution and screen shape for everything; or list, default
 #   tv airplay on|off|restart|status     AirPlay receiver (pauses while tv shows something)
+#   tv music on|off|restart|status       sound-only AirPlay, alongside any picture
+#   tv music mix | solo          play other sounds too, or mute them while a phone is connected
 set -euo pipefail
 UNIT=tv-display
 SOUND=tv-sound
@@ -143,6 +145,9 @@ cmd_sstv() {
   [ $show = 0 ] || show --image-display-duration=inf -- "$DIR/sstv.png" || return 1
   play_sound "$DIR/sstv.wav" $loop "$vol" $mute
   echo "sending $info"
+  if ss -tnH state established '( sport >= :7200 and sport <= :7202 )' 2>/dev/null | grep -q .; then
+    echo "note: a phone is connected to TV Music; music playing now can spoil the received picture" >&2
+  fi
 }
 cmd_morse() {
   local mode=sound freq=600 wpm="" speed=() loop=0 vol="" mute=0 out="" words=() text code file
@@ -175,6 +180,17 @@ cmd_morse() {
   local opts=(--keepaspect=no); [ $loop = 0 ] || opts+=(--loop-file=inf); [ -z "$vol" ] || opts+=(--volume="$vol")
   show "${opts[@]}" -- "$file"
 }
+# set_config KEY=VALUE...: replaces these settings (an empty value removes one)
+set_config() {
+  local tmp kv
+  mkdir -p "$(dirname "$CONFIG")"; touch "$CONFIG"; tmp=$(mktemp "$CONFIG.XXXX")
+  cp "$CONFIG" "$tmp"
+  for kv in "$@"; do
+    sed -i "/^${kv%%=*}=/d" "$tmp"
+    [ -z "${kv#*=}" ] || echo "$kv" >> "$tmp"
+  done
+  chmod 644 "$tmp"; mv "$tmp" "$CONFIG"
+}
 display_modes() {
   local c
   for c in /sys/class/drm/card*-*; do
@@ -184,7 +200,7 @@ display_modes() {
   done | sort -t x -k1,1n -k2,2n -u
 }
 cmd_display() {
-  local res="" aspect="" a tmp
+  local res="" aspect="" a
   case ${1:-}$# in
     0) echo "resolution $RES${TV_RESOLUTION:+ (set)}, screen shape $ASPECT${TV_ASPECT:+ (set)}"; return ;;
     list1) display_modes; return ;;
@@ -200,11 +216,7 @@ cmd_display() {
          else echo "expected a resolution like 720x480 or a shape like 4:3, not $a" >&2; return 1; fi
        done ;;
   esac
-  mkdir -p "$(dirname "$CONFIG")"; touch "$CONFIG"; tmp=$(mktemp "$CONFIG.XXXX")
-  { grep -vE '^(TV_RESOLUTION|TV_ASPECT)=' "$CONFIG" || true
-    [ -z "$res" ] || echo "TV_RESOLUTION=$res"
-    [ -z "$aspect" ] || echo "TV_ASPECT=$aspect"; } > "$tmp"
-  chmod 644 "$tmp"; mv "$tmp" "$CONFIG"
+  set_config "TV_RESOLUTION=$res" "TV_ASPECT=$aspect"
   echo "saved: ${res:-default resolution}, ${aspect:-default} shape. Used from the next tv command."
   if systemctl --user -q is-active tv-airplay; then
     if ss -tnH state established '( sport >= :7100 and sport <= :7102 )' 2>/dev/null | grep -q .; then
@@ -233,7 +245,7 @@ show_text() {
     --sub-font-size=$size --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
     --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=${CW}x$CH:r=2"
 }
-usage() { sed -n '2,16p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
 
 test_usage() { cat <<'H'
 tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
@@ -379,6 +391,18 @@ case $cmd in
       *) usage 1 >&2 ;;
     esac ;;
   status) systemctl --user status "$UNIT" --no-pager 2>/dev/null || echo "nothing playing" ;;
+  music)
+    case ${1:-status} in
+      on) systemctl --user enable --now tv-music
+        echo "On your phone, choose \"${MUSIC_NAME:-TV Music}\" as the AirPlay speaker." ;;
+      off) systemctl --user disable --now tv-music ;;
+      restart) systemctl --user try-restart tv-music; echo "restarted, if it was on" ;;
+      mix) set_config TV_MUSIC_SOLO=; echo "phone music and other sounds play together" ;;
+      solo) set_config TV_MUSIC_SOLO=1; echo "what tv is playing is muted while a phone is connected" ;;
+      status) systemctl --user status tv-music --no-pager || true
+        echo "other sounds: $([ "${TV_MUSIC_SOLO:-}" = 1 ] && echo "muted while a phone is connected" || echo "play together with the phone")" ;;
+      *) usage 1 >&2 ;;
+    esac ;;
   gui) exec "$(dirname "$HELPER")/tv-gui" ;;
   display) cmd_display "$@" ;;
   _airplay-return)
