@@ -378,7 +378,7 @@ def sections():
             Button("  Details", lambda app: app.view("Screen mirroring", TV, "airplay", "status")),
             Button("Sound only", lambda app: app.switch("sound"), "plays alongside any picture",
                    state=lambda s: "on" if s["enabled"][1] else "off"),
-            Text("MUSIC_NAME", "  Name", "Enter renames it", conf.get("MUSIC_NAME", ""), "TV Sound",
+            Text("AIRPLAY_SOUND_NAME", "  Name", "Enter renames it", conf.get("AIRPLAY_SOUND_NAME", ""), "TV Sound",
                  action=lambda app, f: app.run(["sound", "name", f.value])),
             Button("  Other sounds", lambda app: app.run(["sound", "mix" if app.state["solo"] else "solo"]),
                    "while a phone is connected: play them too, or mute what tv is playing",
@@ -397,7 +397,7 @@ def sections():
             Button("Status", lambda app: app.view("Status", TV, "status")),
             Button("Picture log", lambda app: app.view("Picture log", TV, "log")),
             Button("SSTV / Morse log", lambda app: app.view("SSTV / Morse log", "cat", os.path.join(helper.CACHE, "sound.log"))),
-            Button("Sound only log", lambda app: app.view("Sound only log", "journalctl", "--user", "-u", "tv-music", "-n", "300",
+            Button("Sound only log", lambda app: app.view("Sound only log", "journalctl", "--user", "-u", "tv-airplay-sound", "-n", "300",
                                                           "--no-pager", "-o", "short-iso")),
             Button("AirPlay log", lambda app: app.view("AirPlay log", "journalctl", "--user", "-u", "tv-airplay", "-n", "300",
                                                        "--no-pager", "-o", "short-iso")),
@@ -475,11 +475,11 @@ class App:
 
     def poll(self):
         while not self.quit.is_set():
-            units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-music").split()
+            units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-airplay-sound").split()
             new = {"now": "", "paused": False, "muted": False, "volume": None, "time": None,
-                   "units": (units + [""] * 4)[:4], "solo": read_config().get("TV_MUSIC_SOLO") == "1",
+                   "units": (units + [""] * 4)[:4], "solo": read_config().get("AIRPLAY_SOUND_SOLO") == "1",
                    "enabled": [u == "enabled" for u in
-                               output_of("systemctl", "--user", "is-enabled", "tv-airplay", "tv-music").split() + [""] * 2][:2]}
+                               output_of("systemctl", "--user", "is-enabled", "tv-airplay", "tv-airplay-sound").split() + [""] * 2][:2]}
             if new["units"][0] == "active":
                 try:
                     p = helper.Player()

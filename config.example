@@ -10,8 +10,8 @@
 #AIRPLAY_NAME="TV Transmitter"
 
 # Name of the sound-only receiver, and 1 to mute other sounds while a phone is connected
-#MUSIC_NAME="TV Sound"
-#TV_MUSIC_SOLO=1
+#AIRPLAY_SOUND_NAME="TV Sound"
+#AIRPLAY_SOUND_SOLO=1
 
 # Docker container whose avahi should announce AirPlay, if one already owns mDNS
 #AIRPLAY_MDNS_CONTAINER=scrypted

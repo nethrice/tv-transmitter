@@ -5,7 +5,7 @@ StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=-%h/.config/tv/config
-ExecStart=%h/.local/bin/tv-airplay --music
+ExecStart=%h/.local/bin/tv-airplay --sound
 SuccessExitStatus=1
 Restart=always
 RestartSec=5

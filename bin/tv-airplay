@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """AirPlay receiver on the HDMI output. Run by tv-airplay.service (user unit).
 
-With --music it is a second, sound-only receiver (tv-music.service). That one
+With --sound it is a second, sound-only receiver (tv-airplay-sound.service). That one
 never opens the display, so pictures and other sounds carry on alongside it.
 
 UxPlay announces itself through avahi. Normally that is the host's avahi-daemon.
@@ -14,10 +14,10 @@ import glob, hashlib, os, re, signal, socket, subprocess, sys, threading, time
 from fractions import Fraction
 
 CONTAINER = os.environ.get("AIRPLAY_MDNS_CONTAINER", "")
-MUSIC = "--music" in sys.argv[1:]
-NAME = os.environ.get("MUSIC_NAME") or "TV Sound" if MUSIC else os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
-PORT = 7200 if MUSIC else 7100  # and the two after it
-SOCK = os.environ["XDG_RUNTIME_DIR"] + ("/tv-music-bus" if MUSIC else "/tv-airplay-bus")
+SOUND_ONLY = "--sound" in sys.argv[1:]
+NAME = os.environ.get("AIRPLAY_SOUND_NAME") or "TV Sound" if SOUND_ONLY else os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
+PORT = 7200 if SOUND_ONLY else 7100  # and the two after it
+SOCK = os.environ["XDG_RUNTIME_DIR"] + ("/tv-airplay-sound-bus" if SOUND_ONLY else "/tv-airplay-bus")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "tv", "config")
 HELPER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tv-helper")
 RELAY = r'''
@@ -80,7 +80,7 @@ canvas = f"{720 * AW // AH // 2 * 2}x720"
 
 def device_id():
     """A second receiver needs its own hardware address; keep it the same between starts."""
-    digest = hashlib.sha256(b"tv-music" + open("/etc/machine-id", "rb").read()).digest()
+    digest = hashlib.sha256(b"tv-airplay-sound" + open("/etc/machine-id", "rb").read()).digest()
     return ":".join(f"{b:02x}" for b in (0x02, *digest[:5]))
 
 def connected():
@@ -96,12 +96,12 @@ def connected():
 def solo():
     """Read every time, so that changing it does not interrupt the sound."""
     try:
-        return re.search(r"^TV_MUSIC_SOLO=[\"']?1", open(CONFIG).read(), re.M) is not None
+        return re.search(r"^AIRPLAY_SOUND_SOLO=[\"']?1", open(CONFIG).read(), re.M) is not None
     except OSError:
         return False
 
 def mute_others():
-    """While a phone is connected and TV_MUSIC_SOLO is set, mute whatever tv is playing."""
+    """While a phone is connected and AIRPLAY_SOUND_SOLO is set, mute whatever tv is playing."""
     muted = None
     while True:
         player = None
@@ -128,7 +128,7 @@ if CONTAINER:
     env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={SOCK}"
 
 command = ["uxplay", "-n", NAME, "-nh", "-p", str(PORT), "-nohold", "-as", audio_sink()]
-if MUSIC:
+if SOUND_ONLY:
     command += ["-m", device_id(), "-vs", "0"]
 else:
     command += [
@@ -142,7 +142,7 @@ else:
         "-vs", f"capsfilter caps=video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio=1/1 ! "
                f"kmssink connector-id={connector()} force-modesetting=true"]
 ux = subprocess.Popen(command, env=env)
-if MUSIC:
+if SOUND_ONLY:
     threading.Thread(target=mute_others, daemon=True).start()
 signal.signal(signal.SIGTERM, lambda *_: ux.terminate())
 sys.exit(ux.wait() and 1)

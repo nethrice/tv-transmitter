@@ -100,7 +100,7 @@ class Config(unittest.TestCase):
                 self.assertEqual(tv("sound", "name", bad).returncode, 1, bad)
             self.assertEqual(tv("sound", "name", "TV Transmitter").returncode, 0)
             self.assertEqual(tv("airplay", "name", "").returncode, 1)
-            tv("music", "name", "")
+            tv("sound", "name", "")
             self.assertEqual(tv("airplay", "name", "").returncode, 0)
             self.assertEqual(g.read_config(), {})
 
