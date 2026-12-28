@@ -126,6 +126,24 @@ AirPlay, and it comes back when they finish.
   leave the host's avahi off and set `AIRPLAY_MDNS_CONTAINER`. The container
   needs Python 3, and your user needs access to Docker.
 
+## Resolution and screen shape
+
+One setting changes the HDMI signal for everything: video, cards, text, Morse
+and AirPlay.
+
+```
+tv display                  # show the current setting
+tv display list             # resolutions the display or converter accepts
+tv display 720x480 4:3      # NTSC-style signal for a 4:3 TV
+tv display 720x576 4:3      # PAL-style signal for a 4:3 TV
+tv display 4:3              # change only the shape
+tv display default          # back to 1280x720
+```
+
+The shape is that of the screen itself. If the circle on `tv test` looks like an
+egg, the shape is wrong. The setting applies from the next `tv` command. The text
+console keeps its own resolution.
+
 ## Settings
 
 The display and sound output are detected automatically. To override them, edit
@@ -135,7 +153,10 @@ The display and sound output are detected automatically. To override them, edit
 
 - `tv log` shows the player's log; `journalctl --user -u tv-airplay` shows AirPlay's.
 - No picture on the TV: check the channel, and PAL/NTSC on the converter.
-- AirPlay needs an output that accepts 1280x720.
+- The default signal is 1280x720. If your display does not accept that, choose
+  another with `tv display`.
+- Old graphics cards can hang when the screen changes hands many times in a few
+  seconds. `journalctl -k` then shows driver timeouts, and a reboot is needed.
 - With more than one graphics card, the player picks the card itself.
 - `tests/render-cards.sh` renders every card to a file, and `tests/test_helper.py`
   checks SSTV, Morse and playlists. Neither uses the display.

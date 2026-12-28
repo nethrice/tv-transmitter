@@ -11,3 +11,7 @@
 
 # Docker container whose avahi should announce AirPlay, if one already owns mDNS
 #AIRPLAY_MDNS_CONTAINER=scrypted
+
+# HDMI resolution and screen shape; easiest to set with: tv display 720x480 4:3
+#TV_RESOLUTION=720x480
+#TV_ASPECT=4:3

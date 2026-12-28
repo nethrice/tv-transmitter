@@ -11,6 +11,7 @@
 #   tv pause | resume | mute | unmute | seek +30 | vol 0-100 | now
 #   tv stop [sound|picture]      stop everything, or just one of them
 #   tv status | log
+#   tv display [WxH] [W:H]      HDMI resolution and screen shape for everything; or list, default
 #   tv airplay on|off|status     AirPlay receiver (pauses while tv shows something)
 set -euo pipefail
 UNIT=tv-display
@@ -23,6 +24,19 @@ DIR=${XDG_CACHE_HOME:-$HOME/.cache}/tv
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 mkdir -p "$DIR"; chmod 700 "$DIR"  # logs and playlists can contain account details
 IPC=$XDG_RUNTIME_DIR/tv-player
+
+# The HDMI signal (TV_RESOLUTION) and the shape of the screen showing it (TV_ASPECT).
+# Pictures are drawn on a CWxCH canvas with square pixels and that shape.
+RES=${TV_RESOLUTION:-1280x720}
+W=${RES%x*} H=${RES#*x}
+case ${TV_ASPECT:-}/$RES in
+  /720x480|/720x576) ASPECT=4:3 ;;
+  /*) ASPECT=$W:$H ;;
+  *) ASPECT=$TV_ASPECT ;;
+esac
+CH=720 CW=$(( 720 * ${ASPECT%:*} / ${ASPECT#*:} / 2 * 2 ))
+MODE_OPTS=(--monitorpixelaspect="$(awk "BEGIN { printf \"%.9f\", ${ASPECT%:*} / ${ASPECT#*:} * $H / $W }")")
+[ -z "${TV_RESOLUTION:-}" ] || MODE_OPTS+=(--sdl-switch-mode --geometry="$RES")
 
 # first HDMI sound output, unless TV_AUDIO is set in the config
 audio_device() {
@@ -37,16 +51,18 @@ stop() {
 }
 show() {
   local audio; audio=$(audio_device)
-  stop
+  if systemctl --user -q is-active "$UNIT"; then stop; sleep 0.5; else stop; fi
+  # stopping the old picture scheduled the return of AirPlay
+  systemctl --user stop tv-airplay-return.timer 2>/dev/null || true
   : > "$DIR/mpv.log"
   local tries=${WAIT:-20}
   # vo=sdl on KMS: unlike vo=drm it also works on drivers without DRM atomic support
   systemd-run --user --quiet --collect --unit="$UNIT" --working-directory="$PWD" \
     -p Conflicts=tv-airplay.service -p After=tv-airplay.service \
-    -p ExecStopPost="/bin/sh -c 'systemctl --user -q is-enabled tv-airplay && systemctl --user --no-block start tv-airplay'" \
+    -p ExecStopPost="-\"$(realpath "$0")\" _airplay-return" \
     --setenv=SDL_VIDEODRIVER=kmsdrm -- \
     mpv --no-config --no-terminal --log-file="$DIR/mpv.log" --msg-level=all=warn \
-    --vo=sdl --fs --profile=fast \
+    --vo=sdl --fs "${MODE_OPTS[@]}" --profile=fast \
     --hwdec=no --audio-device="$audio" --no-input-terminal \
     --input-ipc-server="$IPC" --osd-margin-x=64 --osd-margin-y=48 "${@//\$/\$\$}" # systemd would expand $
   while [ $((tries--)) -gt 0 ]; do
@@ -155,8 +171,43 @@ cmd_morse() {
   echo "$code"
   if [ -n "$out" ]; then echo "saved to $out"; return; fi
   if [ "$mode" = sound ]; then play_sound "$file" $loop "$vol" $mute; return; fi
-  local opts=(); [ $loop = 0 ] || opts+=(--loop-file=inf); [ -z "$vol" ] || opts+=(--volume="$vol")
+  local opts=(--keepaspect=no); [ $loop = 0 ] || opts+=(--loop-file=inf); [ -z "$vol" ] || opts+=(--volume="$vol")
   show "${opts[@]}" -- "$file"
+}
+display_modes() {
+  local c
+  for c in /sys/class/drm/card*-*; do
+    [ "$(cat "$c/status" 2>/dev/null)" = connected ] || continue
+    [ -z "${TV_CONNECTOR:-}" ] || [[ $c = *-"$TV_CONNECTOR" ]] || continue
+    grep -vE 'i$' "$c/modes" || true
+  done | sort -t x -k1,1n -k2,2n -u
+}
+cmd_display() {
+  local res="" aspect="" a tmp
+  case ${1:-} in
+    "") echo "resolution $RES${TV_RESOLUTION:+ (set)}, screen shape $ASPECT${TV_ASPECT:+ (set)}"; return ;;
+    list) display_modes; return ;;
+    default) ;;
+    *) for a in "$@"; do
+         if [[ $a =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]; then res=$a
+           display_modes | grep -qx "$a" || { echo "the display does not offer $a (see 'tv display list')" >&2; return 1; }
+         elif [[ $a =~ ^[1-9][0-9]?:[1-9][0-9]?$ ]]; then aspect=$a
+         else echo "expected a resolution like 720x480 or a shape like 4:3, not $a" >&2; return 1; fi
+       done
+       # whatever is not given keeps its setting
+       res=${res:-${TV_RESOLUTION:-}} aspect=${aspect:-${TV_ASPECT:-}} ;;
+  esac
+  mkdir -p "$(dirname "$CONFIG")"; touch "$CONFIG"; tmp=$(mktemp "$CONFIG.XXXX")
+  { grep -vE '^(TV_RESOLUTION|TV_ASPECT)=' "$CONFIG" || true
+    [ -z "$res" ] || echo "TV_RESOLUTION=$res"
+    [ -z "$aspect" ] || echo "TV_ASPECT=$aspect"; } > "$tmp"
+  chmod 644 "$tmp"; mv "$tmp" "$CONFIG"
+  echo "saved: ${res:-default resolution}, ${aspect:-default} shape. Used from the next tv command."
+  if systemctl --user -q is-active tv-airplay; then
+    if ss -tnH state established '( sport >= :7100 and sport <= :7102 )' 2>/dev/null | grep -q .; then
+      echo "Someone is using AirPlay now; it changes when AirPlay next restarts."
+    else systemctl --user restart tv-airplay; fi
+  fi
 }
 # opens a playlist; an empty source means the last one
 open_m3u() {
@@ -177,9 +228,9 @@ show_text() {
     printf '%s\n' "$1" | sed 's/^[[:space:]]*$/\xc2\xa0/'; } > "$DIR/text.srt"
   show --sub-file="$DIR/text.srt" --sub-font="DejaVu Sans" --sub-bold=yes \
     --sub-font-size=$size --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
-    --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=1280x720:r=2"
+    --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=${CW}x$CH:r=2"
 }
-usage() { sed -n '2,14p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
 
 test_usage() { cat <<'H'
 tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
@@ -228,22 +279,22 @@ test_build() {
   done
   if [ $given = 1 ]; then text="${words[*]}"; text=${text//\\n/$'\n'}; fi
 
-  local z=s=1280x720
+  local z=s=${CW}x$CH
   case $card in
     bars)    src="smptehdbars=$z:r=2"; guides=${guides:-1} ;;
     smpte)   src="smptebars=$z:r=2" ;;
     pal)     src="pal75bars=$z:r=2" ;;
     grid)    src="color=black:$z:r=2,drawgrid=w=80:h=80:t=2:c=white" ;;
-    ramp)    src="gradients=$z:r=2:c0=black:c1=white:n=2:x0=0:y0=0:x1=1279:y1=0:speed=0.00001" ;;
+    ramp)    src="gradients=$z:r=2:c0=black:c1=white:n=2:x0=0:y0=0:x1=$((CW-1)):y1=0:speed=0.00001" ;;
     color:*) [[ ${card#color:} =~ ^[A-Za-z0-9]+$ ]] || { echo "bad colour" >&2; return 1; }
              src="color=${card#color:}:$z:r=2" ;;
     classic) src="testsrc=$z:r=30" ;;
     motion)  src="testsrc2=$z:r=30" ;;
-    zone)    src="zoneplate=s=640x360:r=20:kx2=200:ky2=200:kt=15,scale=1280:720" ;;
-    plasma)  src="gradients=s=320x180:r=20:n=5:speed=0.03:c0=red:c1=blue:c2=lime:c3=magenta:c4=yellow,scale=1280:720" ;;
-    noise)   src="color=gray:s=426x240:r=20,format=yuv420p,noise=c0s=100:c0f=t,format=gray,scale=1280:720:flags=neighbor" ;;
-    life)    src="life=s=160x90:r=10:mold=10:ratio=0.3:life_color=lime:death_color=0x203060:mold_color=0x101030,scale=1280:720:flags=neighbor" ;;
-    fractal) src="mandelbrot=s=640x360:r=15,scale=1280:720" ;;
+    zone)    src="zoneplate=s=640x360:r=20:kx2=200:ky2=200:kt=15,scale=$CW:$CH" ;;
+    plasma)  src="gradients=s=320x180:r=20:n=5:speed=0.03:c0=red:c1=blue:c2=lime:c3=magenta:c4=yellow,scale=$CW:$CH" ;;
+    noise)   src="color=gray:s=426x240:r=20,format=yuv420p,noise=c0s=100:c0f=t,format=gray,scale=$CW:$CH:flags=neighbor" ;;
+    life)    src="life=s=160x90:r=10:mold=10:ratio=0.3:life_color=lime:death_color=0x203060:mold_color=0x101030,scale=$CW:$CH:flags=neighbor" ;;
+    fractal) src="mandelbrot=s=640x360:r=15,scale=$CW:$CH" ;;
     bounce)  src="color=0x101840:$z:r=30" ;;
     sync)    src="color=black:$z:r=30,drawbox=w=iw:h=ih:c=white:t=fill:enable='lt(mod(t,1),0.1)'"
              [ "$sound" = off ] || sound=beep ;;
@@ -255,7 +306,7 @@ test_build() {
          *_pipe|image2) src="movie=$DIR/custom,loop=-1:1,setpts=N/2/TB,fps=2" ;;
          *) src="movie=$DIR/custom:loop=0,setpts=N/FRAME_RATE/TB" ;;
        esac
-       src+=",scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:-1:-1,setsar=1" ;;
+       src+=",scale=$CW:$CH:force_original_aspect_ratio=decrease,pad=$CW:$CH:-1:-1,setsar=1" ;;
   esac
 
   case $sound in
@@ -268,18 +319,18 @@ test_build() {
 
   GRAPH="$src,format=bgr0"
   if [ "${guides:-0}" = 1 ]; then
-    [ -s "$DIR/guides.png" ] || ffmpeg -v error -y -f lavfi -i color=black@0:s=1280x720,format=rgba -frames:v 1 -update 1 -vf "
-      geq=r=255:g=255:b=255:a='if(lt(abs(hypot(X-640,Y-360)-250),3),255,0)',
-      drawbox=x=2:y=2:w=1276:h=716:c=red:t=4:replace=1,
-      drawbox=x=64:y=36:w=1152:h=648:c=yellow:t=4:replace=1,
-      drawbox=x=128:y=72:w=1024:h=576:c=lime:t=4:replace=1" "$DIR/guides.png"
-    GRAPH="movie=$DIR/guides.png[g];$GRAPH[b];[b][g]overlay=format=rgb,format=bgr0"
+    [ -s "$DIR/guides-$CW.png" ] || ffmpeg -v error -y -f lavfi -i color=black@0:s=${CW}x$CH,format=rgba -frames:v 1 -update 1 -vf "
+      geq=r=255:g=255:b=255:a='if(lt(abs(hypot(X-$((CW/2)),Y-360)-250),3),255,0)',
+      drawbox=x=2:y=2:w=$((CW-4)):h=716:c=red:t=4:replace=1,
+      drawbox=x=$((CW/20)):y=36:w=$((CW*9/10)):h=648:c=yellow:t=4:replace=1,
+      drawbox=x=$((CW/10)):y=72:w=$((CW*8/10)):h=576:c=lime:t=4:replace=1" "$DIR/guides-$CW.png"
+    GRAPH="movie=$DIR/guides-$CW.png[g];$GRAPH[b];[b][g]overlay=format=rgb,format=bgr0"
   fi
   if [ -n "$text" ]; then
     text=$(printf '%s\n' "$text" | fold -s -w 24 | sed 's/ *$//')
     printf '%s' "$text" > "$DIR/test.txt"
     longest=$(awk '{ if (length($0)>m) m=length($0) } END { print m+0 }' <<< "$text")
-    size=$(( 1000 * 100 / (72 * (longest > 0 ? longest : 1)) )); [ $size -le 80 ] || size=80
+    size=$(( CW * 78 / (72 * (longest > 0 ? longest : 1)) )); [ $size -le 80 ] || size=80
     pos="x=(w-tw)/2:y=(h-th)/2"
     [ "$card" != bounce ] || pos="x='64+abs(mod(t*170,2*(w-tw-128))-(w-tw-128))':y='36+abs(mod(t*110,2*(h-th-72))-(h-th-72))'"
     GRAPH+=",drawtext=font='DejaVu Sans':textfile=$DIR/test.txt:expansion=none:text_align=C:fontsize=$size:fontcolor=white:box=1:boxcolor=black:boxborderw=16:$pos"
@@ -325,6 +376,14 @@ case $cmd in
       *) usage 1 >&2 ;;
     esac ;;
   status) systemctl --user status "$UNIT" --no-pager 2>/dev/null || echo "nothing playing" ;;
+  display) cmd_display "$@" ;;
+  _airplay-return)
+    # a moment later, so that switching pictures does not hand the screen back and
+    # forth: rapid takeovers can hang fragile display drivers
+    if systemctl --user -q is-enabled tv-airplay; then
+      systemd-run --user --quiet --collect --unit=tv-airplay-return --on-active=3 --timer-property=AccuracySec=100ms \
+        sh -c 'systemctl --user -q is-active tv-display || systemctl --user start tv-airplay' 2>/dev/null || true
+    fi ;;
   airplay)
     case ${1:-status} in
       on) stop; systemctl --user enable --now tv-airplay ;;

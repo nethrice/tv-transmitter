@@ -8,6 +8,7 @@ relayed into the container through `docker exec`. If the relay drops (container
 restarted or updated) we exit and systemd restarts us.
 """
 import glob, os, re, signal, socket, subprocess, sys, threading
+from fractions import Fraction
 
 CONTAINER = os.environ.get("AIRPLAY_MDNS_CONTAINER", "")
 NAME = os.environ.get("AIRPLAY_NAME") or "TV Transmitter"
@@ -63,6 +64,13 @@ def watch(p):
     print("discovery connection closed, restarting", flush=True)
     ux.terminate()
 
+RES = os.environ.get("TV_RESOLUTION") or "1280x720"
+W, H = map(int, RES.split("x"))
+aspect = os.environ.get("TV_ASPECT") or ("4:3" if RES in ("720x480", "720x576") else f"{W}:{H}")
+AW, AH = map(int, aspect.split(":"))
+par = Fraction(AW * H, AH * W)  # shape of one HDMI pixel on the screen
+canvas = f"{720 * AW // AH // 2 * 2}x720"
+
 env = dict(os.environ)
 if CONTAINER:
     if docker("test", "-S", "/run/dbus/system_bus_socket").wait():
@@ -77,9 +85,15 @@ if CONTAINER:
     env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={SOCK}"
 
 ux = subprocess.Popen(
-    ["uxplay", "-n", NAME, "-nh", "-p", "7100", "-s", "1280x720@30", "-fps", "30", "-nohold", "-avdec",
-     "-vc", "videoconvert ! videoscale add-borders=true ! video/x-raw,width=1280,height=720,pixel-aspect-ratio=1/1",
-     "-vs", f"kmssink connector-id={connector()} force-modesetting=true",
+    ["uxplay", "-n", NAME, "-nh", "-p", "7100", "-s", canvas + "@30", "-fps", "30", "-nohold", "-avdec",
+     # fit to the screen's shape, then relabel the pixels as square so the sink leaves them alone
+     # (the relabelling only negotiates when the pixel format is fixed)
+     "-vc", "videoconvert ! videoscale add-borders=true ! "
+            f"video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio={par.numerator}/{par.denominator} ! "
+            "capssetter caps=video/x-raw,pixel-aspect-ratio=1/1",
+     # UxPlay adds a scaler here; without fixed caps after it, it picks a size of its own
+     "-vs", f"capsfilter caps=video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio=1/1 ! "
+            f"kmssink connector-id={connector()} force-modesetting=true",
      "-as", audio_sink()],
     env=env)
 signal.signal(signal.SIGTERM, lambda *_: ux.terminate())
