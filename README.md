@@ -30,7 +30,9 @@ and Enter; F1 lists all keys. It also shows the `tv` command each form would run
 
 ### Web page
 
-`tv web` serves the same menu as plain web pages, without scripts.
+`tv web` serves the same menu as web pages for phones and computers, with a player
+bar on top and the whole playlist to search and pick from. The pages also work
+without scripts. Channel logos are loaded from wherever the playlist says.
 
 ```
 tv web                                    # port 8090, for everyone on your network

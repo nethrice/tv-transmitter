@@ -127,10 +127,10 @@ class Morse(unittest.TestCase):
 
 class Playlist(unittest.TestCase):
     LIST = '''#EXTM3U
-#EXTINF:-1 tvg-id="a" group-title="News, World",News One, HD
+#EXTINF:-1 tvg-id="a" tvg-logo="http://l/a.png" group-title="News, World",News One, HD
 #EXTVLCOPT:http-user-agent=Special/1.0
 http://example.com/1.m3u8
-#EXTINF:-1,Two
+#EXTINF:-1 tvg-logo="file:///etc/x",Two
 sub/2.ts
 #EXTINF:-1,Bad
 file:///etc/passwd
@@ -142,6 +142,7 @@ https://example.com/3|User-Agent=K%2F1&Referer=http%3A%2F%2Fr%2F
         items = h.parse_m3u(self.LIST, "http://host/lists/x.m3u", False)
         self.assertEqual([i["title"] for i in items], ["News One, HD", "Two", "Kodi"])
         self.assertEqual((items[0]["group"], items[0]["user-agent"]), ("News, World", "Special/1.0"))
+        self.assertEqual(items[0]["logo"], "http://l/a.png")
         self.assertEqual(items[1], {"title": "Two", "url": "http://host/lists/sub/2.ts"})
         self.assertEqual((items[2]["user-agent"], items[2]["referrer"]), ("K/1", "http://r/"))
         self.assertEqual(h.parse_m3u("/etc/passwd\n", "http://host/", False)[0]["url"], "http://host/etc/passwd")

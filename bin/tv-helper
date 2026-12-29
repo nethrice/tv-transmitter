@@ -351,6 +351,8 @@ def parse_m3u(text, base, local):
             info.update(title=title or attrs.get("tvg-name", ""))
             if attrs.get("group-title"):
                 info["group"] = attrs["group-title"]
+            if attrs.get("tvg-logo", "").lower().startswith(("http://", "https://")):
+                info["logo"] = attrs["tvg-logo"]
         elif line.startswith("#EXTGRP:"):
             info["group"] = line[8:].strip()
         elif line.startswith("#EXTVLCOPT:"):
@@ -484,12 +486,18 @@ def clock(sec):
 
 
 def now(p):
+    title, details = now_parts(p)
+    return ", ".join([title, *details])
+
+
+def now_parts(p):
     items = playing_items(p)
     pos = next((n for n, i in enumerate(items) if i["current"]), 0)
     title = items[pos]["title"] if items else "?"
     if title.startswith("av://"):
         title = "test card or text"
-    parts = [f"{pos + 1}/{len(items)}  {title}" if len(items) > 1 else title]
+    parts = []
+    shown = f"{pos + 1}/{len(items)}  {title}" if len(items) > 1 else title
     if p.get("time-pos") is None:
         parts.append("connecting")
     elif p.get("pause"):
@@ -497,7 +505,7 @@ def now(p):
     if p.get("duration") and len(items) and not title.startswith("test card"):
         parts.append(f"{clock(p.get('time-pos') or 0)} of {clock(p.get('duration'))}")
     parts.append("muted" if p.get("mute") else f"volume {p.get('volume', 0):.0f}")
-    return ", ".join(parts)
+    return shown, parts
 
 
 def number(text, what):

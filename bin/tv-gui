@@ -364,7 +364,7 @@ def sections():
             Choice("resolution", "Resolution", resolutions, conf.get("TV_RESOLUTION") or "default"),
             Choice("shape", "Screen shape", [("auto", "automatic")] + [(s, s) for s in SHAPES] + [("other", "other")],
                    "auto" if not shape else shape if shape in SHAPES else "other",
-                   "if the circle on the test card is an egg, change this"),
+                   "the shape of your TV; if the test card circle is an egg, change this"),
             Text("other", "Other shape", "like 4:3", shape if shape not in SHAPES else "",
                  show=lambda v: v["shape"] == "other"),
             Button("Apply"),
@@ -483,7 +483,7 @@ class App:
 
     def refresh(self):
         units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-airplay-sound").split()
-        new = {"now": "", "paused": False, "muted": False, "volume": None, "time": None,
+        new = {"now": "", "parts": ("", []), "duration": None, "paused": False, "muted": False, "volume": None, "time": None,
                "units": (units + [""] * 4)[:4], "solo": read_config().get("AIRPLAY_SOUND_SOLO") == "1",
                "sound_volume": read_config().get("AIRPLAY_SOUND_VOLUME", "100"),
                "enabled": [u == "enabled" for u in
@@ -491,7 +491,8 @@ class App:
         if new["units"][0] == "active":
             try:
                 p = helper.Player()
-                new.update(now=helper.now(p), paused=bool(p.get("pause")), muted=bool(p.get("mute")),
+                parts = helper.now_parts(p)
+                new.update(now=", ".join([parts[0], *parts[1]]), parts=parts, duration=p.get("duration"), paused=bool(p.get("pause")), muted=bool(p.get("mute")),
                            volume=p.get("volume"), time=p.get("time-pos"))
                 p.sock.close()
             except (LookupError, OSError, ValueError):

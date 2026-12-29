@@ -39,7 +39,7 @@ class Pages(unittest.TestCase):
     def press(self, section, label, sent={}):
         """Press the button with this label, as shown on the page. Returns what tv was asked to do."""
         page = self.ask("/" + quote(section))[1]
-        value = re.search(rf'name="b" value="([^"]*)">{re.escape(label)}<', page)
+        value = re.search(rf'name="b" value="([^"]*)"[^>]*>(?:<svg(?:(?!</svg>).)*</svg>)?(?:<span class="sr">)?{re.escape(label)}<', page)
         self.assertTrue(value, f"no button {label} in {section}")
         open(CALLS, "w").close()
         self.assertEqual(self.ask("/" + quote(section), {**sent, "b": unescape(value[1])})[0], 303)
@@ -48,6 +48,8 @@ class Pages(unittest.TestCase):
     def test_everything_is_there(self):
         """Every field of the terminal menu is on its page."""
         for s in w.gui.sections():
+            if s.name == "Channels":
+                continue
             code, page, _ = self.ask("/" + quote(s.name))
             self.assertEqual(code, 200, s.name)
             for f in s.fields:
@@ -70,7 +72,9 @@ class Pages(unittest.TestCase):
                          [["sstv", "-m", "robot36", "-l", "test"]])
         self.assertEqual(self.press("Morse", "Send", {"text": "SOS", "mode": "flash"}), [["morse", "-m", "flash", "--", "SOS"]])
         self.assertEqual(self.press("Display", "Apply", {"shape": "4:3"}), [["display", "default", "4:3"]])
-        self.assertEqual(self.press("AirPlay", "+"), [["sound", "vol", "+10"]])
+        n = str([f.less is not None for f in w.gui.sections()[9].fields if isinstance(f, w.gui.Button)].index(True) + 2)
+        self.ask("/AirPlay", {"b": n + "+"})
+        self.assertIn('["sound", "vol", "+10"]', open(CALLS).read())
         self.assertEqual(self.press("Morse", "Send", {"text": ""}), [])
         self.assertIn("type a message", self.ask("/Morse")[1])
 
@@ -162,18 +166,67 @@ class Pages(unittest.TestCase):
                            ("é" * 300 + ".mp4", "é" * 100 + ".mp4")):
             self.assertEqual(w.file_name(name), safe)
 
-    def test_channels(self):
-        saved = w.gui.helper.saved_channels
-        w.gui.helper.saved_channels = lambda: [{"title": f"News <{n}>", "url": f"http://x/{n}"} for n in range(600)]
+    def test_playlist(self):
+        saved, refresh = w.gui.helper.saved_channels, w.Web.refresh
+        channels = [{"title": f"News <{n}>", "url": f"http://x/{n}", "group": "A&B" if n % 2 else "C", "logo": "http://x/l.png"} for n in range(600)]
+        w.gui.helper.saved_channels = lambda: channels
+        shown = lambda page: [int(n) for n in re.findall(r'name="b" value="play:(\d+)"', page)]
         try:
-            page = self.ask("/Channels?q=news+599")[1]
-            self.assertEqual(re.findall(r'name="b" value="(\d+)"', page), ["599"])
-            self.assertEqual(self.ask("/Channels")[1].count("<li"), w.MOST)
-            self.ask("/Channels", {"b": "599"})
-            self.assertEqual(open(CALLS).read(), '["m3u", "", "600"]\n')
-            self.assertEqual(self.ask("/Channels", {"b": "600"})[0], 400)
+            self.assertEqual(self.ask("/Channels")[2], "/Playlist")
+            page = self.ask("/Playlist")[1]
+            self.assertEqual(shown(page), list(range(w.MOST)))
+            self.assertIn("News &lt;0&gt;", page)
+            self.assertEqual(shown(self.ask("/Playlist?page=3")[1]), list(range(400, 600)))
+            self.assertEqual(shown(self.ask("/Playlist?q=news+599")[1]), [599])
+            self.assertEqual(shown(self.ask("/Playlist?group=A%26B")[1])[:3], [1, 3, 5])
+            self.assertEqual(shown(self.ask("/Playlist?page=99&q=" + quote("<5>"))[1]), [5])
+            self.assertIn("Nothing matches", self.ask("/Playlist?q=zzz")[1])
+            for page in ("0", "x", "-1", "9" * 30):
+                self.assertTrue(shown(self.ask("/Playlist?page=" + page)[1]))
+            goto = self.ask("/Playlist?q=5&group=C&page=2", {"b": "play:598"})[2]
+            self.assertEqual(goto, "/Playlist?q=5&group=C&page=2")
+            self.assertEqual(open(CALLS).read(), '["m3u", "", "599"]\n')
+            self.assertEqual(self.ask("/Playlist", {"b": "play:600"})[0], 400)
+
+            def playing(app):
+                refresh(app)
+                app.queue, app.position = queue, 450
+            w.Web.refresh = playing
+            queue = [("", c["url"]) for c in channels]
+            page = self.ask("/Playlist")[1]
+            self.assertIn('page=3#play450"', page)
+            self.assertNotIn("Playing now", page)
+            self.assertIn('<li id="play450" class=now>', self.ask("/Playlist?page=3")[1])
+            queue = [("my <film>", "/a"), ("b", "/b")]
+            page = self.ask("/Playlist")[1]
+            self.assertIn("my &lt;film&gt;", page)
+            open(CALLS, "w").close()
+            self.ask("/Playlist", {"b": "queue:1"})
+            self.assertEqual(open(CALLS).read(), '["goto", "2"]\n')
         finally:
-            w.gui.helper.saved_channels = saved
+            w.gui.helper.saved_channels, w.Web.refresh = saved, refresh
+
+    def test_live(self):
+        code, text, _ = self.ask("/live")
+        parts = json.loads(text)
+        self.assertEqual((code, parts["output"]), (200, ""))
+        page = self.ask("/Remote")[1]
+        for key in parts:  # the script finds each part on the page
+            self.assertIn("data-list" if key == "list" else f'data-live="{key}"', page)
+        self.ask("/Remote", {"b": "key:louder"})
+        self.assertIn("vol +5", json.loads(self.ask("/live")[1])["output"])
+        self.assertEqual(self.ask("/tv.css")[1], w.CSS)
+        self.assertEqual(self.ask("/tv.js")[1], w.JS)
+
+    def test_fitting_fields(self):
+        """Fields that do not fit the other choices are marked, and the script can ask again."""
+        page = self.ask("/Test%20card")[1]
+        self.assertIn('data-key="color" data-off', page)
+        self.assertIn('data-key="freq">', page)
+        shown = json.loads(self.ask("/Test%20card", {"b": "shown", "card": "color", "sound": "off"})[1])
+        self.assertIn("color", shown)
+        self.assertNotIn("freq", shown)
+        self.assertEqual(open(CALLS).read(), "")
 
     def test_protection(self):
         stop = {"b": "key:stop"}

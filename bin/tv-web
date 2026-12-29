@@ -1,11 +1,11 @@
 #!/usr/bin/python3 -I
-"""The menu of `tv gui` as plain web pages. Started by `tv web`.
+"""The menu of `tv gui` as web pages. Started by `tv web`.
 
 The pages are drawn from the same sections as the terminal menu, and every
 action runs the ordinary `tv` command. Usage: tv-web ADDRESS PORT, with an
 optional password in TV_WEB_PASSWORD.
 """
-import base64, errno, hmac, importlib.machinery, importlib.util, ipaddress, os, re, secrets, shlex, shutil, socket, sys, tempfile
+import base64, errno, hashlib, hmac, importlib.machinery, importlib.util, ipaddress, json, os, re, secrets, shlex, shutil, socket, sys, tempfile
 import threading, time
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +19,7 @@ loader.exec_module(gui)
 PASSWORD = os.environ.pop("TV_WEB_PASSWORD", "")  # popped, so that commands do not inherit it
 TOKEN = secrets.token_urlsafe(16)  # in every form, so that other web sites cannot press buttons here
 FROM_CONFIG = ("Display", "AirPlay", "Settings")
-MOST = 500  # channels on one page
+MOST = 200  # channels on one page
 UPLOADS = os.path.join(gui.helper.CACHE, "uploads")
 KEEP_FREE = 1 << 30  # bytes of disk space that uploads leave alone
 KEEP_FOR = 24 * 3600  # seconds; older uploads go when a new one arrives, unless they are playing
@@ -33,9 +33,40 @@ class Web(gui.App):
         self.output, self.busy, self.state = [], "", {}
         self.search, self.channel_row, self.channels, self.matches = gui.Text("search", "Search"), 0, [], []
         self.lock = threading.Lock()
+        self.viewed, self.seen, self.seen_at = None, self.output, 0  # a log being shown; the last message
+        self.queue, self.position = [], None  # what the player has: [(title, address)]
 
     def view(self, title, *command):
-        self.output = [title, ""] + (gui.output_of(*command).splitlines() or ["(empty)"])
+        self.output = self.viewed = [title, ""] + (gui.output_of(*command).splitlines() or ["(empty)"])
+
+    def news(self):
+        """The result of the last command, for a while."""
+        if self.output is not self.seen:
+            self.seen, self.seen_at = self.output, time.monotonic()
+        return self.output if self.output is not self.viewed and time.monotonic() - self.seen_at < 60 else []
+
+    def refresh(self):
+        super().refresh()
+        self.queue, self.position = [], None
+        if self.state["units"][0] == "active":
+            try:
+                p = gui.helper.Player()
+                items = gui.helper.playing_items(p)
+                self.queue = [(i["title"], i["url"]) for i in items]
+                self.position = next((n for n, i in enumerate(items) if i["current"]), None)
+                p.sock.close()
+            except (LookupError, OSError, ValueError):
+                pass
+
+    def playing_channel(self):
+        """Which channel of the saved playlist is on, if any."""
+        same = self.queue and [a for _, a in self.queue] == [c["url"] for c in self.channels]
+        return self.position if same else None
+
+    def list_id(self):
+        """Changes when the lists on the playlist page need drawing again."""
+        self.channels = gui.helper.saved_channels()
+        return hashlib.sha256(repr((self.channels, self.queue, self.position)).encode()).hexdigest()[:12]
 
     def open(self, name):
         """Select a section; its settings may have been changed elsewhere."""
@@ -209,7 +240,12 @@ def clean_uploads():
 
 # ---------------------------------------------------------------- pages
 
+ICONS = {"prev": "M6 5h2v14H6zM20 5v14L9 12z", "pause": "M6 5h4v14H6zM14 5h4v14h-4z", "resume": "M7 4v16l13-8z",
+         "next": "M16 5h2v14h-2zM4 5v14l11-7z", "stop": "M6 6h12v12H6z"}
+
+
 def link(name, **query):
+    query = {k: v for k, v in query.items() if v not in ("", None)}
     return "/" + quote(name) + ("?" + urlencode(query) if query else "")
 
 
@@ -217,70 +253,172 @@ def right_token(sent):
     return hmac.compare_digest(sent.get("token", "").encode(), TOKEN.encode())
 
 
-def form(name, inside, tag="p"):
+def form(name, inside, extra="", **query):
     files = ' enctype="multipart/form-data"' if 'type="file"' in inside else ""
-    return (f'<form method="post"{files} action="{escape(link(name))}"><{tag}>'
-            f'<input type="hidden" name="token" value="{TOKEN}">{inside}</{tag}></form>\n')
+    return (f'<form method="post"{files}{extra} action="{escape(link(name, **query))}">'
+            f'<input type="hidden" name="token" value="{TOKEN}">{inside}</form>\n')
 
 
 def button(value, label, extra=""):
     return f'<button name="b" value="{escape(value)}"{extra}>{escape(label)}</button>'
 
 
+def icon(key):
+    return f'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="{ICONS[key]}"/></svg>'
+
+
+def live(app):
+    """The parts of the page that change by themselves, as HTML. The script fetches them again and again."""
+    s, busy = app.state, app.busy
+    title, details = s["parts"]
+    if not title:
+        title = s["now"] or ("Ready for AirPlay" if s["units"][2] == "active" else "Nothing is playing")
+    bar = ""
+    if s["time"] is not None and s["duration"]:
+        bar = f'<progress max="{s["duration"]:.0f}" value="{s["time"]:.0f}"></progress>'
+    pause = "resume" if s["paused"] else "pause"
+    return {"now": f"<strong>{escape(title)}</strong><small>{escape(' · '.join(details))}</small>{bar}",
+            "pause": f'{icon(pause)}<span class="sr">{pause.capitalize()}</span>',
+            "volume": f"{s['volume']:.0f}%" if s["volume"] is not None else "–",
+            "time": gui.helper.clock(s["time"]) if s["time"] is not None else "–",
+            "status": "".join(f'<span{" class=on" if u == "active" else ""}>{n}</span>' for n, u in
+                              zip(("Picture", "SSTV / Morse", "AirPlay", "Sound only"), s["units"])),
+            "output": draw_output([f"Working on: {busy}"] if busy else app.news())}
+
+
+def draw_output(lines):
+    if not lines:
+        return ""
+    bad = lines[0].startswith(("Failed", "Check the form", "Not saved", "Still"))
+    rest = f"<pre>{escape(chr(10).join(lines[1:]))}</pre>" if "".join(lines[1:]).strip() else ""
+    return f'<div class="note{" bad" if bad else ""}">{escape(lines[0])}{rest}</div>'
+
+
+def hint_of(f):
+    skip = f.hint.startswith("Enter ") or isinstance(f, gui.Button) and f.less
+    return f"<small>{escape(f.hint)}</small>" if f.hint and not skip else ""
+
+
 def draw_button(app, n, f):
-    s, label = app.state, f.label.strip()
-    value = f.state(s) if f.state else ""
-    if f.key == "vol" and s["volume"] is not None:
-        value = f"{s['volume']:.0f}"
-    if f.key == "seek" and s["time"] is not None:
-        value = gui.helper.clock(s["time"])
+    label = f.label.strip()
     if f.less:
-        return f"{escape(label)} {button(f'{n}-', '-')} {escape(value)} {button(f'{n}+', '+')}"
-    return button(str(n), label) + (f" {escape(value)}" if value else "")
+        value = f'<output data-live="{"volume" if f.key == "vol" else "time"}">{LIVE[f.key](app)}</output>' if f.key else \
+            f"<output>{escape(f.state(app.state))}</output>"
+        return (f'<div class="row"><span>{escape(label)}{hint_of(f)}</span><span class="step">'
+                f"{button(f'{n}-', '−', ' aria-label=' + chr(34) + 'less' + chr(34))}{value}"
+                f"{button(f'{n}+', '+', ' aria-label=' + chr(34) + 'more' + chr(34))}</span></div>")
+    if f.state:
+        value = f.state(app.state)
+        return (f'<div class="row"><span>{escape(label)}{hint_of(f)}</span>'
+                f'<button name="b" value="{n}" class="state {"on" if value == "on" else ""}" aria-label="{escape(label)}: {escape(value)}">'
+                f"{escape(value)}</button></div>")
+    return button(str(n), label)
+
+
+LIVE = {"vol": lambda app: live(app)["volume"], "seek": lambda app: live(app)["time"]}
 
 
 def draw_field(f):
-    name = f'name="{escape(f.key)}" id="{escape(f.key)}"'
-    label = f'<label for="{escape(f.key)}">{escape(f.label.strip())}</label>'
-    hint = "" if f.hint.startswith("Enter ") and not isinstance(f, gui.Toggle) else f.hint
+    key = escape(f.key)
+    name = f'name="{key}" id="{key}"'
     if isinstance(f, gui.Toggle):
-        return f'<input type="checkbox" {name}{" checked" if f.value else ""}> {label}' + (f" <small>{escape(hint)}</small>" if hint else "")
+        return f'<label class="check"><input type="checkbox" {name}{" checked" if f.value else ""}><span>{escape(f.label.strip())}{hint_of(f)}</span></label>'
     if isinstance(f, gui.Choice):
         options = "".join(f'<option value="{escape(v)}"{" selected" if v == f.value else ""}>{escape(l)}</option>' for v, l in f.options)
         box = f"<select {name}>{options}</select>"
     else:
-        box = f'<input {name} value="{escape(f.value)}" placeholder="{escape(f.empty)}" size="40" autocapitalize="off">'
+        box = f'<input {name} value="{escape(f.value)}" placeholder="{escape(f.empty)}" autocapitalize="off" autocomplete="off">'
         if f.path in ("one", "many"):
-            box += " " + button("browse:" + f.key, "Browse the server")
-            box += (f'<br><label>or from this computer: <input type="file" name="upload:{escape(f.key)}"'
-                    f'{" multiple" if f.path == "many" else ""}></label>')
-    return f"{label}<br>{box}" + (f" <small>{escape(hint)}</small>" if hint else "")
+            box = (f'<div class="join">{box}{button("browse:" + f.key, "Browse the server")}</div>'
+                   f'<label class="file">or from this computer: <input type="file" name="upload:{key}"'
+                   f'{" multiple" if f.path == "many" else ""}></label>')
+    return f'<label for="{key}">{escape(f.label.strip())}</label>{box}{hint_of(f)}'
 
 
 def draw_section(app, section):
     fields = list(enumerate(section.fields))
     if section.build or section.name == "Settings":
-        last = str(fields[-1][0])
+        last = fields[-1][0]
+        shown = section.visible()
         # the first button is the one Enter presses, so repeat the real one, hidden
-        rows = [button(last, "", " hidden")]
-        rows += [draw_button(app, n, f) if isinstance(f, gui.Button) else draw_field(f) for n, f in fields]
-        return form(section.name, "</p>\n<p>".join(rows))
-    # each its own form: here Enter in a text field must not press another button
-    return "".join(form(section.name, draw_button(app, n, f) if isinstance(f, gui.Button)
-                        else draw_field(f) + " " + button(str(n), "Save")) for n, f in fields)
+        inside = button(str(last), "", " hidden")
+        for n, f in fields[:-1]:
+            # data-off: the script hides what does not fit the other choices
+            inside += f'<div class="field" data-key="{escape(f.key)}"{"" if f in shown else " data-off"}>{draw_field(f)}</div>\n'
+        return form(section.name, inside + button(str(last), section.fields[last].label, ' class="main"'), ' class="card"')
+    if section.name in ("Remote", "Logs"):
+        steps = "".join(draw_button(app, n, f) for n, f in fields if f.less)
+        rest = "".join(draw_button(app, n, f) for n, f in fields if not f.less)
+        quiet = " data-quiet" if section.name == "Remote" else ""
+        return form(section.name, f'{steps}<div class="buttons">{rest}</div>', f' class="card"{quiet}')
+    # one card for each device, and each field its own form:
+    # here Enter in a text field must not press another button
+    out = ""
+    for n, f in fields:
+        if not f.label.startswith(" "):
+            out += ("</div>" if out else "") + '<div class="card">'
+        inside = draw_button(app, n, f) if isinstance(f, gui.Button) else \
+            draw_field(f).replace("<input ", '<div class="join"><input ', 1) + button(str(n), "Save") + "</div>"
+        plain = isinstance(f, gui.Button) and not f.less and not f.state
+        out += form(section.name, inside, ' class="small"' if plain else "")
+    return out + "</div>"
 
 
-def draw_channels(app, search):
-    app.search.set(search)
+def draw_playlist(app, section, query):
+    q, group = query.get("q", ""), query.get("group", "")
+    app.search.set(q)
     app.load_channels()
-    out = f'<form><p><input name="q" value="{escape(search)}" placeholder="Search" size="40"> <button>Search</button></p></form>'
-    if not app.matches:
-        return out + ("<p>No channel matches.</p>" if app.channels else "<p>No playlist yet. Open one under Playlist.</p>")
-    if len(app.matches) > MOST:
-        out += f"<p>The first {MOST} of {len(app.matches)}. Search to see others.</p>"
-    rows = "".join(f"<li value={n + 1}>{button(str(n), app.channels[n].get('title') or 'no name')} "
-                   f"<small>{escape(app.channels[n].get('group') or '')}</small></li>\n" for n in app.matches[:MOST])
-    return out + form("Channels", rows, "ol")
+    count = len(app.channels)
+    opener = draw_section(app, section)
+    if not count:
+        return opener + f'<div id="lists">{draw_queue(app)}</div>'
+    groups = list(dict.fromkeys(c.get("group", "") for c in app.channels if c.get("group")))
+    pick = ""
+    if len(groups) > 1:
+        pick = '<select name="group" aria-label="Group"><option value="">All groups</option>' + "".join(
+            f'<option{" selected" if g == group else ""}>{escape(g)}</option>' for g in groups) + "</select>"
+    return (f'<details class="opener"><summary>Open another playlist</summary>{opener}</details>\n'
+            f'<form class="find" action="{link("Playlist")}"><input type="search" name="q" value="{escape(q)}" placeholder="Search {count} channels" '
+            f'aria-label="Search">{pick}<button>Search</button></form>\n'
+            f'<div id="lists">{draw_queue(app)}{draw_channels(app, q, group, query.get("page", ""))}</div>')
+
+
+def draw_queue(app):
+    """Files started with Play, which are not in the saved playlist."""
+    if len(app.queue) < 2 or app.playing_channel() is not None:
+        return ""
+    rows = "".join(draw_row(f"queue:{n}", n, title, now=n == app.position) for n, (title, _) in enumerate(app.queue[:MOST]))
+    return "<h2>Playing now</h2>" + form("Playlist", f'<ol class="list">{rows}</ol>', " data-quiet")
+
+
+def draw_row(value, n, title, group="", logo="", now=False):
+    picture = f'<img src="{escape(logo)}" alt="" loading="lazy">' if logo else ""
+    return (f'<li id="{value.replace(":", "")}"{" class=now" if now else ""}><button name="b" value="{value}"><span class="n">{n + 1}</span>'
+            f'<span class="logo">{picture}</span><span class="title">{escape(title or "no name")}<small>{escape(group)}</small></span>'
+            f"</button></li>\n")
+
+
+def draw_channels(app, q, group, page):
+    found = [n for n in app.matches if not group or app.channels[n].get("group") == group]
+    now, pages = app.playing_channel(), max(1, -(-len(found) // MOST))
+    page = min(max(int(page) if re.fullmatch(r"\d{1,6}", page) else 1, 1), pages)
+    title = f"{len(found)} channel{'s' if len(found) != 1 else ''}"
+    jump = ""
+    if now in found:
+        at = found.index(now) // MOST + 1
+        jump = f'<a href="{escape(link("Playlist", q=q, group=group, page=at))}#play{now}">Go to the one playing</a>'
+    out = f'<div class="head"><h2>{title}</h2>{jump}</div>'
+    rows = ""
+    for n in found[(page - 1) * MOST:page * MOST]:
+        c = app.channels[n]
+        rows += draw_row(f"play:{n}", n, c.get("title"), c.get("group") or "", c.get("logo") or "", n == now)
+    if not rows:
+        return out + "<p>Nothing matches. Try a shorter search.</p>"
+    out += form("Playlist", f'<ol class="list">{rows}</ol>', " data-quiet", q=q, group=group, page=page)
+    if pages > 1:
+        step = lambda p, l: f'<a class="button" href="{escape(link("Playlist", q=q, group=group, page=p))}">{l}</a>' if 1 <= p <= pages else "<span></span>"
+        out += f'<p class="pages">{step(page - 1, "Previous")}<span>Page {page} of {pages}</span>{step(page + 1, "Next")}</p>'
+    return out
 
 
 def draw_files(section, key, folder):
@@ -289,54 +427,261 @@ def draw_files(section, key, folder):
         folder = os.path.dirname(folder)
     try:
         found = sorted((e for e in os.scandir(folder) if not e.name.startswith(".")), key=lambda e: (not e.is_dir(), e.name.lower()))
-        note = "" if found else "<p>Nothing here.</p>"
+        note = "" if found else "<p>This folder is empty.</p>"
     except OSError as e:
         found, note = [], f"<p>{escape(e.strerror)}</p>"
     at = lambda path: escape(link(section, browse=key, dir=path))
     # names that are not valid text cannot be passed on through a web page
     found = [e for e in found if e.name.isprintable()]
-    out = f'<p>{escape(folder)}</p>{note}<ul><li><a href="{at(os.path.dirname(folder))}">up</a></li>\n'
+    rows = "" if folder == "/" else f'<li><a href="{at(os.path.dirname(folder))}">← Up one folder</a></li>\n'
     for e in found:
-        out += (f'<li><a href="{at(e.path)}">{escape(e.name)}/</a></li>\n' if e.is_dir()
-                else f'<li><button name="file" value="{escape(e.path)}">{escape(e.name)}</button></li>\n')
-    return form(section, f'<input type="hidden" name="b" value="pick:{escape(key)}">{out}</ul>', "div") + \
-        f'<p><a href="{escape(link(section))}">Cancel</a></p>'
+        rows += (f'<li><a href="{at(e.path)}"><b>{escape(e.name)}/</b></a></li>\n' if e.is_dir()
+                 else f'<li><button name="file" value="{escape(e.path)}">{escape(e.name)}</button></li>\n')
+    return (f'<div class="head"><h2>{escape(folder)}</h2><a href="{escape(link(section))}">Cancel</a></div>{note}'
+            + form(section, f'<input type="hidden" name="b" value="pick:{escape(key)}"><ul class="list files">{rows}</ul>'))
 
 
 def draw_page(app, name, query):
     app.refresh()
-    section, s = app.open(name), app.state
-    menu = " | ".join(f"<b>{escape(x.name)}</b>" if x is section else f'<a href="{escape(link(x.name))}">{escape(x.name)}</a>'
-                      for x in app.sections)
-    status = ", ".join(f"{n} {'on' if u == 'active' else 'off'}"
-                       for n, u in zip(("picture", "SSTV/Morse", "AirPlay", "sound only"), s["units"]))
-    now = s["now"] or ("ready for AirPlay" if s["units"][2] == "active" else "nothing is playing")
-    keys = form(name, " ".join(button("key:" + k, l) for k, l in
-                               (("prev", "Previous"), ("pause", "Resume" if s["paused"] else "Pause"), ("next", "Next"), ("stop", "Stop"))))
-    key = query.get("browse")
-    if key in [f.key for f in section.fields if getattr(f, "path", None)]:
-        body = draw_files(name, key, query.get("dir"))
-    elif name == "Channels":
-        body = draw_channels(app, query.get("q", ""))
+    section, now = app.open(name), live(app)
+    put = lambda key, tag="div", extra="": f'<{tag} data-live="{key}"{extra}>{now[key]}</{tag}>'
+    menu = "".join(f'<a href="{escape(link(x.name))}"{" aria-current=page" if x is section else ""}>{escape(x.name)}</a>'
+                   for x in app.sections if x.name != "Channels")
+    key = lambda k, label: f'<button name="b" value="key:{k}">{icon(k)}<span class="sr">{label}</span></button>'
+    keys = form(name, key("prev", "Previous") + f'<button name="b" value="key:pause" class="big" data-live="pause">{now["pause"]}</button>'
+                + key("next", "Next") + key("stop", "Stop")
+                + f'<span class="step"><button name="b" value="key:quieter" aria-label="Quieter">−</button>{put("volume", "output")}'
+                '<button name="b" value="key:louder" aria-label="Louder">+</button></span>', ' class="keys" data-quiet')
+    browse, title = query.get("browse"), section.title
+    if browse in [f.key for f in section.fields if getattr(f, "path", None)]:
+        body, title = draw_files(name, browse, query.get("dir")), "Choose a file on the server"
+    elif name == "Playlist":
+        body = draw_playlist(app, section, query)
+        title = "Pick a channel to watch" if app.channels else title
     else:
         body = draw_section(app, section)
-    output = [f"Working on: {app.busy}"] if app.busy else app.output
+    viewed = f'<h2>{escape(app.output[0])}</h2><pre class="card log">{escape(chr(10).join(app.output[2:]))}</pre>' if app.output is app.viewed else ""
     refresh = 2 if app.busy else 10 if name == "Remote" else 0
-    return (f'<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>tv: {escape(name)}</title>\n'
-            '<meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark">\n'
-            + (f'<meta http-equiv="refresh" content="{refresh}">\n' if refresh else "")
-            + f"</head><body>\n<p>{menu}</p>\n<p>{escape(now)}<br><small>{escape(status)}</small></p>\n{keys}<hr>\n"
-            f"<h1>{escape(name)}</h1>\n<p>{escape(section.title)}</p>\n{body}<hr>\n"
-            f'<pre style="white-space:pre-wrap">{escape(chr(10).join(output))}</pre>\n</body></html>\n')
+    return (f'<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>{escape(name)} – tv</title>\n'
+            '<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">\n'
+            f'<link rel="icon" href="data:,"><link rel="stylesheet" href="/tv.css?{VERSION}"><script src="/tv.js?{VERSION}" defer></script>\n'
+            + (f'<noscript><meta http-equiv="refresh" content="{refresh}"></noscript>\n' if refresh else "")
+            + f'</head><body data-list="{app.list_id()}">\n<header><div class="wide">{put("now", extra=" class=now")}{keys}</div></header>\n'
+            f'<div class="wide page"><nav>{menu}</nav>\n<main>{put("output", extra=" aria-live=polite")}\n'
+            f"<h1>{escape(name)}</h1>\n<p>{escape(title)}</p>\n{body}{viewed}</main></div>\n"
+            f'<footer class="wide">{put("status", extra=" class=status")}</footer>\n</body></html>\n')
 
 
-def handle_post(app, name, sent, uploads):
+CSS = """
+:root { --back: #f3f4f1; --card: #fff; --text: #1d211f; --soft: #5d6660; --line: #d6dad3; --accent: #0b6b5b; --on: #fff; --tint: #dcebe5; --bad: #a3271b }
+@media (prefers-color-scheme: dark) { :root { --back: #141715; --card: #1f2421; --text: #e8ebe7; --soft: #a2aca5; --line: #38403b; --accent: #6fd0b9;
+  --on: #0c1f1a; --tint: #24413a; --bad: #ff9d8f } }
+* { box-sizing: border-box }
+[hidden], [data-live]:empty { display: none !important }
+body { margin: 0; background: var(--back); color: var(--text); font: 16px/1.45 system-ui, sans-serif; overflow-wrap: anywhere }
+.wide { max-width: 62rem; margin: auto; padding: 0 1rem }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+header { position: sticky; top: 0; z-index: 1; background: var(--card); border-bottom: 1px solid var(--line) }
+header::before { content: ""; display: block; height: 4px; background: linear-gradient(90deg, #c0c0c0 14.3%, #c0c000 0 28.6%, #00c0c0 0 42.9%,
+  #00c000 0 57.1%, #c000c0 0 71.4%, #c00000 0 85.7%, #0000c0 0) }
+header .wide { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem; padding-block: .6rem }
+.now { flex: 1 1 14rem; min-width: 0 }
+.now strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+small { display: block; color: var(--soft); font-size: .85rem; font-weight: normal }
+progress { display: block; width: 100%; height: 4px; margin-top: .3rem; appearance: none; border: 0; border-radius: 2px; overflow: hidden; background: var(--line) }
+progress::-webkit-progress-bar { background: var(--line) }
+progress::-webkit-progress-value { background: var(--accent) }
+progress::-moz-progress-bar { background: var(--accent) }
+.keys { display: flex; align-items: center; gap: .4rem }
+svg { width: 1.25rem; height: 1.25rem; fill: currentColor; display: block }
+button, .button, input, select { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: .5rem; background: var(--card); padding: .5rem .8rem; min-height: 2.6rem }
+button, .button { cursor: pointer; font-weight: 500; text-decoration: none }
+button:hover, .button:hover { border-color: var(--accent) }
+button:active { background: var(--tint) }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+.keys > button { padding: .5rem .65rem }
+.main, .big, .state.on { background: var(--accent); border-color: var(--accent); color: var(--on) }
+.main { padding-inline: 1.6rem }
+.main:active, .big:active, .state.on:active { background: var(--accent); opacity: .8 }
+.step { display: inline-flex; align-items: center; gap: .3rem }
+.step output { min-width: 3.4rem; text-align: center; font-variant-numeric: tabular-nums }
+.step button { min-width: 2.6rem }
+.page { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: 2rem; padding-block: 1.2rem }
+nav { display: flex; flex-direction: column; gap: .15rem; align-self: start; position: sticky; top: 6rem }
+nav a { color: inherit; text-decoration: none; padding: .45rem .75rem; border-radius: .5rem; white-space: nowrap }
+nav a:hover { background: var(--tint) }
+nav a[aria-current] { background: var(--tint); font-weight: 600 }
+main { min-width: 0 }
+h1 { font-size: 1.6rem; margin: 0 }
+h1 + p { margin: .1rem 0 1.2rem; color: var(--soft) }
+h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem }
+a { color: var(--accent) }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: .75rem; padding: 1.1rem; margin-bottom: 1rem }
+.field { margin-bottom: 1.1rem }
+.field > label:first-child:not(.check), .card form > label { display: block; font-weight: 600; margin-bottom: .3rem }
+.field input:not([type=checkbox], [type=file]), select { width: 100% }
+.check { display: flex; gap: .6rem; align-items: start }
+input[type=checkbox] { width: 1.2rem; height: 1.2rem; min-height: 0; margin: .15rem 0 0; accent-color: var(--accent); flex: none }
+.join { display: flex; gap: .5rem }
+.join input { flex: 1; min-width: 0 }
+.join button { flex: none }
+.file { display: block; margin-top: .5rem; color: var(--soft) }
+.file input { border: 0; padding: .2rem 0; background: none; max-width: 100% }
+.buttons { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: .6rem }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: .9rem }
+.card > form:first-child .row { font-weight: 600 }
+.card form { margin-bottom: .9rem }
+.card form.small { display: inline-block; margin: 0 .5rem 0 0 }
+.note { background: var(--tint); border-radius: .6rem; padding: .6rem .9rem; margin-bottom: 1rem }
+.bad { background: none; border: 1px solid var(--bad); color: var(--bad) }
+pre { white-space: pre-wrap; margin: .3rem 0 0; font: .85rem/1.5 ui-monospace, monospace }
+.opener { margin-bottom: 1rem }
+summary { cursor: pointer; color: var(--accent); margin-bottom: .7rem }
+.find { display: flex; gap: .5rem; flex-wrap: wrap }
+.find input { flex: 3 1 12rem }
+.find select { flex: 1 1 9rem; width: auto; min-width: 0 }
+.head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin-top: 1.2rem }
+.head h2 { margin: 0 0 .5rem }
+.list { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: .75rem; overflow: clip }
+.list li { scroll-margin-top: 8rem }
+.list li + li { border-top: 1px solid var(--line) }
+.list button, .list a { display: flex; align-items: center; gap: .8rem; width: 100%; border: 0; border-radius: 0; background: none; padding: .55rem .9rem; text-align: left;
+  color: inherit; text-decoration: none; min-height: 3.1rem }
+.list button:hover, .list a:hover { background: var(--tint) }
+.list :focus-visible { outline-offset: -2px }
+.n { flex: none; min-width: 2rem; text-align: right; color: var(--soft); font-variant-numeric: tabular-nums }
+.logo { flex: none; width: 3rem; height: 2rem }
+.list:not(:has(img)) .logo { display: none }
+.logo img { width: 100%; height: 100%; object-fit: contain }
+.title { min-width: 0 }
+.list .now { background: var(--tint); box-shadow: inset 4px 0 var(--accent) }
+.list .now .title { font-weight: 700 }
+.list .now .n { color: var(--accent) }
+.pages { display: flex; justify-content: space-between; align-items: center }
+.pages .button { display: inline-flex; align-items: center }
+.status { display: flex; flex-wrap: wrap; gap: .3rem 1.2rem; color: var(--soft); font-size: .85rem; padding: 1rem 0 2rem }
+.status span::before { content: ""; display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; margin-right: .4rem; border: 1px solid var(--soft) }
+.status .on::before { background: var(--accent); border-color: var(--accent) }
+@media (max-width: 46rem) {
+  .page { display: block; padding-top: 0 }
+  nav { flex-direction: row; overflow-x: auto; position: static; margin: 0 -1rem 1rem; padding: .5rem 1rem; border-bottom: 1px solid var(--line) }
+  .keys { width: 100%; justify-content: space-between }
+  .field .join { flex-wrap: wrap }
+  .field .join input { flex-basis: 100% }
+}
+"""
+
+# Everything works without this; it only saves reloading the page.
+JS = """
+'use strict';
+const all = (what, where = document) => [...where.querySelectorAll(what)];
+const last = {}, body = document.body;
+
+async function refreshLists() {
+  const page = new DOMParser().parseFromString(await (await fetch(location.href)).text(), 'text/html');
+  const from = page.getElementById('lists'), to = document.getElementById('lists');
+  if (from && to) to.replaceWith(from);
+  body.dataset.list = page.body.dataset.list;
+}
+
+let asking = false;
+async function live() {
+  if (asking) return;
+  asking = true;
+  try {
+    const answer = await fetch('/live');
+    if (!answer.ok) return;
+    const { list, ...parts } = await answer.json();
+    for (const [key, html] of Object.entries(parts)) {
+      if (last[key] === html) continue;
+      last[key] = html;
+      all(`[data-live="${key}"]`).forEach(e => { e.innerHTML = html; });
+    }
+    if (list !== body.dataset.list && document.getElementById('lists')) await refreshLists();
+  } catch { /* the server is away for a moment */ } finally { asking = false; }
+}
+setInterval(() => document.hidden || live(), 2500);
+
+function say(text, bad) {
+  const note = document.createElement('div');
+  note.className = bad ? 'note bad' : 'note';
+  note.textContent = text;
+  all('[data-live="output"]').forEach(e => e.replaceChildren(note));
+  delete last.output;
+  return note;
+}
+
+function upload(form, data) {
+  const ask = new XMLHttpRequest(), note = say('Uploading'), bar = document.createElement('progress');
+  note.append(bar);
+  note.scrollIntoView({ block: 'center' });
+  const buttons = all('button', form);
+  buttons.forEach(b => { b.disabled = true; });
+  const failed = text => { buttons.forEach(b => { b.disabled = false; }); say(text, true); };
+  ask.upload.onprogress = e => { bar.max = e.total; bar.value = e.loaded; };
+  ask.upload.onload = () => { note.firstChild.data = 'Uploaded, starting'; };
+  ask.onload = () => ask.status === 200 ? location.assign(ask.responseURL) : failed(ask.responseText.replace(/<[^>]*>/g, ''));
+  ask.onerror = () => failed('The upload did not work. Check the connection and try again.');
+  ask.open('POST', form.action);
+  ask.send(data);
+}
+
+addEventListener('submit', async e => {
+  const form = e.target, data = new FormData(form, e.submitter);
+  if (form.method !== 'post') return;
+  if (all('input[type=file]', form).some(i => i.files.length)) {
+    e.preventDefault();
+    upload(form, data);
+  } else if ('quiet' in form.dataset) {
+    e.preventDefault();
+    setTimeout(live, 150);
+    const answer = await fetch(form.action, { method: 'POST', body: new URLSearchParams(data), redirect: 'manual' });
+    if (answer.type !== 'opaqueredirect') location.reload();
+    else { asking = false; live(); }
+  }
+});
+
+function fit(keys) {
+  all('[data-key]').forEach(f => { f.hidden = keys ? !keys.includes(f.dataset.key) : 'off' in f.dataset; });
+}
+fit();
+addEventListener('change', async e => {
+  const form = e.target.form;
+  if (!form || !all('[data-key]', form).length || e.target.type === 'file') return;
+  const data = new URLSearchParams([...new FormData(form)].filter(([, v]) => typeof v === 'string'));
+  data.set('b', 'shown');
+  const answer = await fetch(form.action, { method: 'POST', body: data });
+  if (answer.ok) fit(await answer.json());
+});
+
+const find = document.querySelector('.find');
+if (find) {
+  find.querySelector('button').hidden = true;  // typing is enough
+  let wait;
+  find.addEventListener('input', () => {
+    clearTimeout(wait);
+    wait = setTimeout(() => {
+      history.replaceState(null, '', '/Playlist?' + new URLSearchParams(new FormData(find)));
+      refreshLists();
+    }, 250);
+  });
+}
+addEventListener('error', e => { if (e.target.tagName === 'IMG') e.target.remove(); }, true);
+const here = document.querySelector('nav [aria-current]');
+if (here) here.parentNode.scrollLeft = here.offsetLeft - innerWidth / 2 + here.offsetWidth / 2;
+"""
+VERSION = hashlib.sha256((CSS + JS).encode()).hexdigest()[:10]
+
+
+def handle_post(app, name, sent, uploads, query):
     """Returns the address to go to next."""
     app.refresh()
     section, b = app.open(name), sent.get("b", "")
     if b.startswith("key:"):
         k = b[4:]
-        if k in ("prev", "next", "stop", "pause"):
+        if k in ("quieter", "louder"):
+            app.run(["vol", "+5" if k == "louder" else "-5"])
+        elif k in ("prev", "next", "stop", "pause"):
             app.run(["resume" if k == "pause" and app.state["paused"] else k])
         return link(name)
     if b.startswith("pick:"):
@@ -344,14 +689,19 @@ def handle_post(app, name, sent, uploads):
         got, old = sent["file"], f.value.strip()
         f.set((old + " " if old else "") + shlex.quote(got) if f.path == "many" else got)
         return link(name)
-    if name == "Channels":
-        app.load_channels()
-        if int(b) not in range(len(app.channels)):
-            raise ValueError(b)
-        app.matches, app.channel_row = [int(b)], 0
-        app.watch()
+    if b.startswith("queue:"):
+        app.run(["goto", str(int(b[6:]) + 1)])
         return link(name)
+    if b.startswith("play:"):
+        app.load_channels()
+        if int(b[5:]) not in range(len(app.channels)):
+            raise ValueError(b)
+        app.matches, app.channel_row = [int(b[5:])], 0
+        app.watch()
+        return link("Playlist", **{k: query.get(k) for k in ("q", "group", "page")})
     app.fill(sent)
+    if b == "shown":  # the script asks which fields fit these choices
+        return [f.key for f in section.visible() if f.key]
     app.use_uploads(uploads)
     if b.startswith("browse:"):
         f = next(f for f in section.fields if f.key == b[7:] and f.path)
@@ -367,6 +717,10 @@ def is_local(address):
     return ip.is_private or ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10")
 
 
+# logos come from wherever the playlist says; everything else only from here
+POLICY = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src http: https: data:; form-action 'self'; base-uri 'none'"
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version, sys_version = "tv", ""
     timeout = 30
@@ -377,7 +731,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, code, text="", **headers):
         data = text.encode("utf-8", "replace")
         self.send_response(code)
-        for k, v in {"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(data)), "Cache-Control": "no-store",
+        for k, v in {"Content-Security-Policy": POLICY, "X-Content-Type-Options": "nosniff", "Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(data)), "Cache-Control": "no-store",
                      "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin", **headers}.items():
             self.send_header(k.replace("_", "-"), v)
         self.end_headers()
@@ -419,9 +773,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed():
             return
+        path = parse_path(self.path)
+        if path in ("tv.css", "tv.js"):
+            kind = "text/css" if path == "tv.css" else "text/javascript"
+            return self.reply(200, CSS if path == "tv.css" else JS, Content_Type=kind + "; charset=utf-8", Cache_Control="private, max-age=604800")
+        if path == "live":
+            with APP.lock:
+                APP.refresh()
+                parts = {**live(APP), "list": APP.list_id()}
+            return self.reply(200, json.dumps(parts), Content_Type="application/json")
         name = self.section_name()
         if not name:
             return self.reply(404, "No such page")
+        if name == "Channels":
+            return self.reply(303, Location=link("Playlist"))
         query = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
         with APP.lock:
             page = draw_page(APP, name, {k: v.replace("\0", "") for k, v in query.items()})
@@ -460,11 +825,14 @@ class Handler(BaseHTTPRequestHandler):
         sent = {k: v.replace("\0", "") for k, v in sent.items()}
         try:
             with APP.lock:
-                goto = handle_post(APP, name, sent, uploads)
+                query = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                goto = handle_post(APP, name, sent, uploads, query)
         except (ValueError, LookupError, StopIteration, TypeError, AttributeError):
             if boundary:
                 body.discard()
             return self.reply(400, "Bad request")
+        if isinstance(goto, list):
+            return self.reply(200, json.dumps(goto), Content_Type="application/json")
         end = time.monotonic() + 20
         while APP.busy and time.monotonic() < end:
             time.sleep(0.05)
