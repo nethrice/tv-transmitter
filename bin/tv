@@ -1,6 +1,7 @@
 #!/bin/bash
 # tv - show things on the HDMI output (for example an analog TV transmitter)
 #   tv gui                       all of this in a menu, for use over SSH
+#   tv web [options]             the same menu as a web page; see 'tv web --help'
 #   tv play [-l] FILE|URL...     video, audio, images, streams or playlists (-l = loop)
 #   tv text "MESSAGE"            big centred text (or pipe text in)
 #   tv test [options] [TEXT]     test cards; see 'tv test --help'
@@ -194,6 +195,51 @@ set_config() {
   chmod 644 "$tmp"; mv "$tmp" "$CONFIG"
 }
 # rename_device UNIT PORT KEY DEFAULT OTHER_NAME [NAME]: an empty name goes back to the default
+web_usage() { cat <<'EOF'
+tv web [options]       start the web page; it keeps running until 'tv web stop' or a reboot
+tv web stop | status
+  -b, --bind IP        address to listen on (default 127.0.0.1, only this machine;
+                       0.0.0.0 is every network this machine is on)
+  -p, --port N         default 8090
+  -P, --password [PW]  ask for this password; leave PW out to type it unseen
+The password can also come from the TV_WEB_PASSWORD environment variable.
+EOF
+}
+cmd_web() {
+  local bind=127.0.0.1 port=8090 shown
+  export TV_WEB_PASSWORD=${TV_WEB_PASSWORD:-}
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h|--help) web_usage; return ;;
+      stop|off) stop tv-web; echo "web page off"; return ;;
+      status) systemctl --user status tv-web --no-pager 2>/dev/null || echo "the web page is off"; return ;;
+      -b|--bind) need $# "$1"; bind=$2; shift ;;
+      -p|--port) need $# "$1"; port=$2; shift ;;
+      -P|--password)
+        case ${2:-} in
+          ""|-*) read -rsp "Password: " TV_WEB_PASSWORD; echo
+            [ -n "$TV_WEB_PASSWORD" ] || { echo "no password given" >&2; return 1; } ;;
+          *) TV_WEB_PASSWORD=$2; shift ;;
+        esac ;;
+      *) echo "unknown option: $1 (see 'tv web --help')" >&2; return 1 ;;
+    esac
+    shift
+  done
+  [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || { echo "the port is 1-65535" >&2; return 1; }
+  [[ $bind =~ ^[0-9a-fA-F.:]+$ ]] || { echo "--bind needs an IP address" >&2; return 1; }
+  stop tv-web
+  # the name alone: the password is taken from the environment and stays out of the process list
+  if ! systemd-run --user --quiet --collect --unit=tv-web --working-directory="$HOME" -p Type=notify \
+    --setenv=TV_WEB_PASSWORD -- "$(dirname "$HELPER")/tv-web" "$bind" "$port" 2>/dev/null; then
+    echo "the web page did not start:" >&2; journalctl --user -u tv-web -n 5 --no-pager -o cat | grep cannot >&2; return 1; fi
+  shown=$bind
+  case $bind in 0.0.0.0|::) shown=$(hostname -I | awk '{print $1}') ;; *:*) shown="[$bind]" ;; esac
+  echo "web page: http://$shown:$port/   (stop it with: tv web stop)"
+  case $bind in
+    127.*|::1) echo "Only this machine can open it. For others, add for example: --bind $(hostname -I | awk '{print $1}')" ;;
+    *) [ -n "$TV_WEB_PASSWORD" ] || echo "note: no password, so anyone who can reach this address can control the TV and see file names" >&2 ;;
+  esac
+}
 sound_volume() {
   local old=${AIRPLAY_SOUND_VOLUME:-100} new pid
   [ $# -gt 0 ] || { echo "sound-only volume: $old%"; return; }
@@ -275,7 +321,7 @@ show_text() {
     --sub-font-size=$size --sub-align-y=center --sub-margin-x=130 --sub-margin-y=0 \
     --sub-pos=100 -- "av://lavfi:color=c=0x101840:s=${CW}x$CH:r=2"
 }
-usage() { sed -n '2,20p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+usage() { sed -n '2,21p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
 
 test_usage() { cat <<'H'
 tv test [options] [TEXT]     TEXT replaces the host name (\n = new line, "" = none)
@@ -436,6 +482,7 @@ case $cmd in
         sound_volume ;;
       *) usage 1 >&2 ;;
     esac ;;
+  web) cmd_web "$@" ;;
   gui) exec "$(dirname "$HELPER")/tv-gui" ;;
   display) cmd_display "$@" ;;
   _airplay-return)

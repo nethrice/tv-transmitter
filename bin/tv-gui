@@ -478,22 +478,25 @@ class App:
 
     def poll(self):
         while not self.quit.is_set():
-            units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-airplay-sound").split()
-            new = {"now": "", "paused": False, "muted": False, "volume": None, "time": None,
-                   "units": (units + [""] * 4)[:4], "solo": read_config().get("AIRPLAY_SOUND_SOLO") == "1",
-                   "sound_volume": read_config().get("AIRPLAY_SOUND_VOLUME", "100"),
-                   "enabled": [u == "enabled" for u in
-                               output_of("systemctl", "--user", "is-enabled", "tv-airplay", "tv-airplay-sound").split() + [""] * 2][:2]}
-            if new["units"][0] == "active":
-                try:
-                    p = helper.Player()
-                    new.update(now=helper.now(p), paused=bool(p.get("pause")), muted=bool(p.get("mute")),
-                               volume=p.get("volume"), time=p.get("time-pos"))
-                    p.sock.close()
-                except (LookupError, OSError, ValueError):
-                    new["now"] = "starting"
-            self.state = new
+            self.refresh()
             self.quit.wait(1.5)
+
+    def refresh(self):
+        units = output_of("systemctl", "--user", "is-active", "tv-display", "tv-sound", "tv-airplay", "tv-airplay-sound").split()
+        new = {"now": "", "paused": False, "muted": False, "volume": None, "time": None,
+               "units": (units + [""] * 4)[:4], "solo": read_config().get("AIRPLAY_SOUND_SOLO") == "1",
+               "sound_volume": read_config().get("AIRPLAY_SOUND_VOLUME", "100"),
+               "enabled": [u == "enabled" for u in
+                           output_of("systemctl", "--user", "is-enabled", "tv-airplay", "tv-airplay-sound").split() + [""] * 2][:2]}
+        if new["units"][0] == "active":
+            try:
+                p = helper.Player()
+                new.update(now=helper.now(p), paused=bool(p.get("pause")), muted=bool(p.get("mute")),
+                           volume=p.get("volume"), time=p.get("time-pos"))
+                p.sock.close()
+            except (LookupError, OSError, ValueError):
+                new["now"] = "starting"
+        self.state = new
 
     def run(self, args):
         """One command at a time: rapid switching is hard on old graphics cards."""

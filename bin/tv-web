@@ -1,0 +1,330 @@
+#!/usr/bin/python3 -I
+"""The menu of `tv gui` as plain web pages. Started by `tv web`.
+
+The pages are drawn from the same sections as the terminal menu, and every
+action runs the ordinary `tv` command. Usage: tv-web ADDRESS PORT, with an
+optional password in TV_WEB_PASSWORD.
+"""
+import base64, hmac, importlib.machinery, importlib.util, ipaddress, os, secrets, shlex, socket, sys, threading, time
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("tv_gui", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tv-gui"))
+gui = importlib.util.module_from_spec(importlib.util.spec_from_loader("tv_gui", loader))
+loader.exec_module(gui)
+
+PASSWORD = os.environ.pop("TV_WEB_PASSWORD", "")  # popped, so that commands do not inherit it
+TOKEN = secrets.token_urlsafe(16)  # in every form, so that other web sites cannot press buttons here
+FROM_CONFIG = ("Display", "AirPlay", "Settings")
+MOST = 500  # channels on one page
+
+
+class Web(gui.App):
+    """The terminal menu's actions, without the terminal."""
+
+    def __init__(self):
+        self.sections, self.menu = gui.sections(), 0
+        self.output, self.busy, self.state = [], "", {}
+        self.search, self.channel_row, self.channels, self.matches = gui.Text("search", "Search"), 0, [], []
+        self.lock = threading.Lock()
+
+    def view(self, title, *command):
+        self.output = [title, ""] + (gui.output_of(*command).splitlines() or ["(empty)"])
+
+    def open(self, name):
+        """Select a section; its settings may have been changed elsewhere."""
+        self.menu = [s.name for s in self.sections].index(name)
+        if name in FROM_CONFIG:
+            self.sections[self.menu] = gui.sections()[self.menu]
+        for f in self.section.fields:
+            if isinstance(f, gui.Choice):
+                f.load()
+        return self.section
+
+    def fill(self, form):
+        """Put the submitted values into the fields."""
+        for f in self.section.fields:
+            if isinstance(f, gui.Toggle):
+                f.value = f.key in form
+            elif isinstance(f, gui.Choice) and form.get(f.key) in [v for v, _ in f.options]:
+                f.value = form[f.key]
+            elif isinstance(f, gui.Text) and f.key in form:
+                f.set(form[f.key])
+
+    def press_button(self, button):
+        f = self.section.fields[int(button.rstrip("+-"))]
+        if button[-1] in "+-":
+            (f.more if button[-1] == "+" else f.less)(self)
+        elif f.action:
+            f.action(self, f) if isinstance(f, gui.Text) else f.action(self)
+        else:
+            try:
+                args = self.section.command()
+            except ValueError as e:
+                self.output = [f"Check the form: {e}"]
+                return
+            if args:
+                self.run(args)
+
+
+# ---------------------------------------------------------------- pages
+
+def link(name, **query):
+    return "/" + quote(name) + ("?" + urlencode(query) if query else "")
+
+
+def form(name, inside, tag="p"):
+    return (f'<form method="post" action="{escape(link(name))}"><{tag}>'
+            f'<input type="hidden" name="token" value="{TOKEN}">{inside}</{tag}></form>\n')
+
+
+def button(value, label, extra=""):
+    return f'<button name="b" value="{escape(value)}"{extra}>{escape(label)}</button>'
+
+
+def draw_button(app, n, f):
+    s, label = app.state, f.label.strip()
+    value = f.state(s) if f.state else ""
+    if f.key == "vol" and s["volume"] is not None:
+        value = f"{s['volume']:.0f}"
+    if f.key == "seek" and s["time"] is not None:
+        value = gui.helper.clock(s["time"])
+    if f.less:
+        return f"{escape(label)} {button(f'{n}-', '-')} {escape(value)} {button(f'{n}+', '+')}"
+    return button(str(n), label) + (f" {escape(value)}" if value else "")
+
+
+def draw_field(f):
+    name = f'name="{escape(f.key)}" id="{escape(f.key)}"'
+    label = f'<label for="{escape(f.key)}">{escape(f.label.strip())}</label>'
+    hint = "" if f.hint.startswith("Enter ") and not isinstance(f, gui.Toggle) else f.hint
+    if isinstance(f, gui.Toggle):
+        return f'<input type="checkbox" {name}{" checked" if f.value else ""}> {label}' + (f" <small>{escape(hint)}</small>" if hint else "")
+    if isinstance(f, gui.Choice):
+        options = "".join(f'<option value="{escape(v)}"{" selected" if v == f.value else ""}>{escape(l)}</option>' for v, l in f.options)
+        box = f"<select {name}>{options}</select>"
+    else:
+        box = f'<input {name} value="{escape(f.value)}" placeholder="{escape(f.empty)}" size="40" autocapitalize="off">'
+        if f.path in ("one", "many"):
+            box += " " + button("browse:" + f.key, "Browse")
+    return f"{label}<br>{box}" + (f" <small>{escape(hint)}</small>" if hint else "")
+
+
+def draw_section(app, section):
+    fields = list(enumerate(section.fields))
+    if section.build or section.name == "Settings":
+        last = str(fields[-1][0])
+        # the first button is the one Enter presses, so repeat the real one, hidden
+        rows = [button(last, "", " hidden")]
+        rows += [draw_button(app, n, f) if isinstance(f, gui.Button) else draw_field(f) for n, f in fields]
+        return form(section.name, "</p>\n<p>".join(rows))
+    # each its own form: here Enter in a text field must not press another button
+    return "".join(form(section.name, draw_button(app, n, f) if isinstance(f, gui.Button)
+                        else draw_field(f) + " " + button(str(n), "Save")) for n, f in fields)
+
+
+def draw_channels(app, search):
+    app.search.set(search)
+    app.load_channels()
+    out = f'<form><p><input name="q" value="{escape(search)}" placeholder="Search" size="40"> <button>Search</button></p></form>'
+    if not app.matches:
+        return out + ("<p>No channel matches.</p>" if app.channels else "<p>No playlist yet. Open one under Playlist.</p>")
+    if len(app.matches) > MOST:
+        out += f"<p>The first {MOST} of {len(app.matches)}. Search to see others.</p>"
+    rows = "".join(f"<li value={n + 1}>{button(str(n), app.channels[n].get('title') or 'no name')} "
+                   f"<small>{escape(app.channels[n].get('group') or '')}</small></li>\n" for n in app.matches[:MOST])
+    return out + form("Channels", rows, "ol")
+
+
+def draw_files(section, key, folder):
+    folder = os.path.realpath(os.path.expanduser(folder or "."))
+    if not os.path.isdir(folder):
+        folder = os.path.dirname(folder)
+    try:
+        found = sorted((e for e in os.scandir(folder) if not e.name.startswith(".")), key=lambda e: (not e.is_dir(), e.name.lower()))
+        note = "" if found else "<p>Nothing here.</p>"
+    except OSError as e:
+        found, note = [], f"<p>{escape(e.strerror)}</p>"
+    at = lambda path: escape(link(section, browse=key, dir=path))
+    # names that are not valid text cannot be passed on through a web page
+    found = [e for e in found if e.name.isprintable()]
+    out = f'<p>{escape(folder)}</p>{note}<ul><li><a href="{at(os.path.dirname(folder))}">up</a></li>\n'
+    for e in found:
+        out += (f'<li><a href="{at(e.path)}">{escape(e.name)}/</a></li>\n' if e.is_dir()
+                else f'<li><button name="file" value="{escape(e.path)}">{escape(e.name)}</button></li>\n')
+    return form(section, f'<input type="hidden" name="b" value="pick:{escape(key)}">{out}</ul>', "div") + \
+        f'<p><a href="{escape(link(section))}">Cancel</a></p>'
+
+
+def draw_page(app, name, query):
+    app.refresh()
+    section, s = app.open(name), app.state
+    menu = " | ".join(f"<b>{escape(x.name)}</b>" if x is section else f'<a href="{escape(link(x.name))}">{escape(x.name)}</a>'
+                      for x in app.sections)
+    status = ", ".join(f"{n} {'on' if u == 'active' else 'off'}"
+                       for n, u in zip(("picture", "SSTV/Morse", "AirPlay", "sound only"), s["units"]))
+    now = s["now"] or ("ready for AirPlay" if s["units"][2] == "active" else "nothing is playing")
+    keys = form(name, " ".join(button("key:" + k, l) for k, l in
+                               (("prev", "Previous"), ("pause", "Resume" if s["paused"] else "Pause"), ("next", "Next"), ("stop", "Stop"))))
+    key = query.get("browse")
+    if key in [f.key for f in section.fields if getattr(f, "path", None)]:
+        body = draw_files(name, key, query.get("dir"))
+    elif name == "Channels":
+        body = draw_channels(app, query.get("q", ""))
+    else:
+        body = draw_section(app, section)
+    output = [f"Working on: {app.busy}"] if app.busy else app.output
+    refresh = 2 if app.busy else 10 if name == "Remote" else 0
+    return (f'<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>tv: {escape(name)}</title>\n'
+            '<meta name="viewport" content="width=device-width"><meta name="color-scheme" content="light dark">\n'
+            + (f'<meta http-equiv="refresh" content="{refresh}">\n' if refresh else "")
+            + f"</head><body>\n<p>{menu}</p>\n<p>{escape(now)}<br><small>{escape(status)}</small></p>\n{keys}<hr>\n"
+            f"<h1>{escape(name)}</h1>\n<p>{escape(section.title)}</p>\n{body}<hr>\n"
+            f'<pre style="white-space:pre-wrap">{escape(chr(10).join(output))}</pre>\n</body></html>\n')
+
+
+def handle_post(app, name, sent):
+    """Returns the address to go to next."""
+    app.refresh()
+    section, b = app.open(name), sent.get("b", "")
+    if b.startswith("key:"):
+        k = b[4:]
+        if k in ("prev", "next", "stop", "pause"):
+            app.run(["resume" if k == "pause" and app.state["paused"] else k])
+        return link(name)
+    if b.startswith("pick:"):
+        f = next(f for f in section.fields if f.key == b[5:] and f.path)
+        got, old = sent["file"], f.value.strip()
+        f.set((old + " " if old else "") + shlex.quote(got) if f.path == "many" else got)
+        return link(name)
+    if name == "Channels":
+        app.load_channels()
+        if int(b) not in range(len(app.channels)):
+            raise ValueError(b)
+        app.matches, app.channel_row = [int(b)], 0
+        app.watch()
+        return link(name)
+    app.fill(sent)
+    if b.startswith("browse:"):
+        f = next(f for f in section.fields if f.key == b[7:] and f.path)
+        return link(name, browse=f.key, dir=f.value if f.path == "one" and "://" not in f.value else "")
+    app.press_button(b)
+    return link(name)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version = "tv", ""
+    timeout = 30
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, text="", **headers):
+        data = text.encode("utf-8", "replace")
+        self.send_response(code)
+        for k, v in {"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(data)), "Cache-Control": "no-store",
+                     "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin", **headers}.items():
+            self.send_header(k.replace("_", "-"), v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def allowed(self):
+        if PASSWORD:
+            try:
+                given = base64.b64decode(self.headers.get("Authorization", "").removeprefix("Basic ")).partition(b":")[2]
+            except ValueError:
+                given = b""
+            if hmac.compare_digest(given, PASSWORD.encode()):
+                return True
+            if self.headers.get("Authorization"):
+                time.sleep(1)  # slow down guessing
+            self.reply(401, "A password is needed; any user name will do.", WWW_Authenticate='Basic realm="tv", charset="UTF-8"')
+            return False
+        # Without a password, only answer to addresses and local names. Otherwise a web site
+        # could point its own name at this machine and use the pages through a visitor's browser.
+        host = ""
+        try:
+            host = urlsplit("//" + self.headers.get("Host", "")).hostname or ""
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            if host and ("." not in host or host.endswith((".local", ".ts.net")) or host == socket.getfqdn().lower()):
+                return True
+        self.reply(403, "To use this name, set a password: tv web --password")
+        return False
+
+    def section_name(self):
+        name = parse_path(self.path) or "Remote"
+        return name if name in [s.name for s in APP.sections] else None
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        name = self.section_name()
+        if not name:
+            return self.reply(404, "No such page")
+        query = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        with APP.lock:
+            page = draw_page(APP, name, {k: v.replace("\0", "") for k, v in query.items()})
+        self.reply(200, page)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        size = self.headers.get("Content-Length", "")
+        if not size.isdigit() or int(size) > 200_000:
+            return self.reply(400, "Bad request")
+        sent = parse_qs(self.rfile.read(int(size)).decode("utf-8", "replace"), keep_blank_values=True)
+        sent = {k: v[-1].replace("\0", "") for k, v in sent.items()}
+        name = self.section_name()
+        if not hmac.compare_digest(sent.get("token", "").encode(), TOKEN.encode()):
+            return self.reply(403, 'This page was out of date, nothing was done. <a href="/">Continue</a>')
+        try:
+            with APP.lock:
+                goto = handle_post(APP, name, sent)
+        except (ValueError, LookupError, StopIteration, TypeError, AttributeError):
+            return self.reply(400, "Bad request")
+        end = time.monotonic() + 20
+        while APP.busy and time.monotonic() < end:
+            time.sleep(0.05)
+        self.reply(303, Location=goto)
+
+
+def parse_path(path):
+    return unquote(urlsplit(path).path).strip("/")
+
+
+def serve(address, port):
+    global APP
+    APP = Web()
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        daemon_threads = True
+
+        def handle_error(self, *args):  # a browser that went away
+            if not isinstance(sys.exception(), OSError):
+                super().handle_error(*args)
+
+    return Server((address, port), Handler)
+
+
+def main():
+    try:
+        server = serve(sys.argv[1], int(sys.argv[2]))
+    except (OSError, OverflowError) as e:
+        sys.exit(f"cannot use {sys.argv[1]} port {sys.argv[2]}: {e}")
+    if os.environ.get("NOTIFY_SOCKET"):  # tell systemd that it works, so that `tv web` can say so
+        path = os.environ.pop("NOTIFY_SOCKET")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(b"READY=1", "\0" + path[1:] if path[0] == "@" else path)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -17,6 +17,7 @@ tv morse "CQ CQ"             # Morse code beeps
 tv airplay on                # AirPlay receiver for iPhone, iPad and Mac
 tv stop                      # back to the console
 tv gui                       # all of it in a menu
+tv web                       # the same menu as a web page
 ```
 
 ## Menu
@@ -26,6 +27,22 @@ Nothing of it appears on the TV. It covers every command and option: playing
 files and playlists, searching channels, test cards, SSTV, Morse, resolution,
 AirPlay, settings and logs, with live status at the top. Use the arrow keys, Tab
 and Enter; F1 lists all keys. It also shows the `tv` command each form would run.
+
+### Web page
+
+`tv web` serves the same menu as plain web pages, without scripts.
+
+```
+tv web                                    # http://127.0.0.1:8090, this machine only
+tv web --bind 192.168.1.5 --port 8000     # reachable from your network
+tv web --bind 0.0.0.0 --password          # every network, asks you for a password to set
+tv web stop
+```
+
+It runs in the background until you stop it or reboot. Without a password, anyone
+who can reach the address can control the TV, browse file names and play or
+overwrite files your user can. The connection is not encrypted, so do not open it
+to the internet; use a VPN or an HTTPS proxy for that.
 
 ## Install
 
@@ -195,8 +212,8 @@ The display and sound output are detected automatically. To override them, edit
 - Old graphics cards can hang when the screen changes hands many times in a few
   seconds. `journalctl -k` then shows driver timeouts, and a reboot is needed.
 - With more than one graphics card, the player picks the card itself.
-- `tests/render-cards.sh` renders every card to a file, and `tests/test_helper.py`
-  and `tests/test_gui.py` check the rest. None of them use the display.
+- `tests/render-cards.sh` renders every card to a file, and `tests/test_helper.py`,
+  `tests/test_gui.py` and `tests/test_web.py` check the rest. None of them use the display.
 
 Tested on Debian 13 with an NVIDIA GeForce 210 (nouveau) and a MacroSilicon
 HDMI-to-analog converter. Reports from other hardware are welcome.
