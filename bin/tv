@@ -198,15 +198,15 @@ set_config() {
 web_usage() { cat <<'EOF'
 tv web [options]       start the web page; it keeps running until 'tv web stop' or a reboot
 tv web stop | status
-  -b, --bind IP        address to listen on (default 127.0.0.1, only this machine;
-                       0.0.0.0 is every network this machine is on)
+  -b, --bind IP        address to listen on (default 0.0.0.0, everyone on your
+                       network; 127.0.0.1 is only this machine)
   -p, --port N         default 8090
   -P, --password [PW]  ask for this password; leave PW out to type it unseen
 The password can also come from the TV_WEB_PASSWORD environment variable.
 EOF
 }
 cmd_web() {
-  local bind=127.0.0.1 port=8090 shown
+  local bind=0.0.0.0 port=8090 shown
   export TV_WEB_PASSWORD=${TV_WEB_PASSWORD:-}
   while [ $# -gt 0 ]; do
     case $1 in
@@ -236,8 +236,8 @@ cmd_web() {
   case $bind in 0.0.0.0|::) shown=$(hostname -I | awk '{print $1}') ;; *:*) shown="[$bind]" ;; esac
   echo "web page: http://$shown:$port/   (stop it with: tv web stop)"
   case $bind in
-    127.*|::1) echo "Only this machine can open it. For others, add for example: --bind $(hostname -I | awk '{print $1}')" ;;
-    *) [ -n "$TV_WEB_PASSWORD" ] || echo "note: no password, so anyone who can reach this address can control the TV and see file names" >&2 ;;
+    127.*|::1) echo "Only this machine can open it." ;;
+    *) [ -n "$TV_WEB_PASSWORD" ] || echo "note: no password, so anyone on your network can control the TV and see file names (add --password to change that)" >&2 ;;
   esac
 }
 sound_volume() {

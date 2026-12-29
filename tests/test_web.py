@@ -130,6 +130,9 @@ class Pages(unittest.TestCase):
         for bad in ({"b": "99"}, {"b": ""}, {"b": "key"}, {"b": "browse:x"}, {"b": "pick:source"}, {}):
             self.assertEqual(self.ask("/Remote", bad)[0], 400, bad)
         self.assertEqual(self.ask("/nothing")[0], 404)
+        for address, local in (("127.0.0.1", 1), ("192.168.1.5", 1), ("10.0.0.1", 1), ("100.100.1.1", 1), ("8.8.8.8", 0), ("::1", 1),
+                               ("fe80::1%eno1", 1), ("::ffff:192.168.1.5", 1), ("::ffff:8.8.8.8", 0), ("2606:4700::1", 0)):
+            self.assertEqual(w.is_local(address), bool(local), address)
         w.PASSWORD = "pässword"
         login = lambda p: {"Authorization": "Basic " + base64.b64encode(b"me:" + p.encode()).decode()}
         self.assertEqual(self.ask("/")[0], 401)

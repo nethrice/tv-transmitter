@@ -33,15 +33,15 @@ and Enter; F1 lists all keys. It also shows the `tv` command each form would run
 `tv web` serves the same menu as plain web pages, without scripts.
 
 ```
-tv web                                    # http://127.0.0.1:8090, this machine only
-tv web --bind 192.168.1.5 --port 8000     # reachable from your network
-tv web --bind 0.0.0.0 --password          # every network, asks you for a password to set
+tv web                                    # port 8090, for everyone on your network
+tv web --password                         # asks you for a password to set
+tv web --bind 127.0.0.1 --port 8000       # this machine only, another port
 tv web stop
 ```
 
 It runs in the background until you stop it or reboot. Without a password, anyone
-who can reach the address can control the TV, browse file names and play or
-overwrite files your user can. The connection is not encrypted, so do not open it
+on your network can control the TV, browse file names and play or overwrite files
+your user can; visitors from the internet are refused. The connection is not encrypted, so do not open it
 to the internet; use a VPN or an HTTPS proxy for that.
 
 ## Install
