@@ -108,6 +108,60 @@ class Pages(unittest.TestCase):
         self.assertEqual(self.press("Play", "Play", {"files": shown, "loop": "on"}), [["play", "-l", "http://x/y", d + "/it's <1>.mp4"]])
         self.assertEqual(self.ask("/Play?browse=files&dir=/nonexistent/x")[0], 200)
 
+    def upload(self, section, button, fields, files, token=None):
+        """files: [(field, file name, data)]"""
+        parts = [("token", None, (token or w.TOKEN).encode())] + [(k, None, v.encode()) for k, v in {**fields, "b": button}.items()]
+        parts += [("upload:" + k, n, d) for k, n, d in files]
+        body = b"".join(b"--XyZ\r\nContent-Disposition: form-data; name=\"" + k.encode() + b'"' + (b'; filename="' + n.encode() + b'"\r\n'
+                        b"Content-Type: video/mp4" if n is not None else b"") + b"\r\n\r\n" + d + b"\r\n" for k, n, d in parts) + b"--XyZ--\r\n"
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
+        c.request("POST", "/" + quote(section), body, {"Content-Type": "multipart/form-data; boundary=XyZ"})
+        r = c.getresponse()
+        return r.status, r.read().decode()
+
+    def test_upload(self):
+        saved = lambda: sorted(os.path.join(d, f) for d, _, fs in os.walk(w.UPLOADS) for f in fs)
+        calls = lambda: [json.loads(l) for l in open(CALLS)]
+        # bigger than one read, and full of things that look like the end
+        big = (b"\r\n--Xy" + os.urandom(1000) + b"\r\n--XyY\r\n\r\n--") * 900
+        self.assertIn('type="file" name="upload:files" multiple', self.ask("/Play")[1])
+        self.assertEqual(self.upload("Play", "2", {"files": "http://x/y"}, [("files", "my film's.mp4", big), ("files", "é $(id).png", b"")])[0], 303)
+        self.assertEqual(calls()[0][:2], ["play", "http://x/y"])
+        first, second = calls()[0][2:]
+        self.assertEqual([os.path.basename(first), os.path.basename(second)], ["my film's.mp4", "é $(id).png"])
+        self.assertEqual(open(first, "rb").read(), big)
+        self.assertEqual(os.stat(w.UPLOADS).st_mode & 0o777, 0o700)
+        # the next upload takes the place of the earlier one in the field, and goes next to the rest
+        open(CALLS, "w").close()
+        self.upload("Play", "2", {"files": w.shlex.join(["http://x/y", first])}, [("files", "../../b.mp4", b"b")])
+        self.assertEqual([calls()[0][1], os.path.basename(calls()[0][2]), len(calls()[0])], ["http://x/y", "b.mp4", 3])
+        self.assertTrue(all(os.path.dirname(os.path.dirname(p)) == w.UPLOADS for p in saved()))
+        # nothing chosen
+        open(CALLS, "w").close()
+        self.upload("Play", "2", {"files": "http://x/y"}, [("files", "", b"")])
+        self.assertEqual(calls(), [["play", "http://x/y"]])
+        # choosing a file also chooses "a picture file"
+        open(CALLS, "w").close()
+        n = str(len(w.gui.sections()[6].fields) - 1)
+        self.upload("SSTV", n, {"source": "test", "mode": "robot36"}, [("image", "a.png", b"x")])
+        self.assertEqual(calls()[0][:3] + [os.path.basename(calls()[0][3])], ["sstv", "-m", "robot36", "a.png"])
+        # refused, cut off or unwanted uploads leave nothing behind
+        before = saved()
+        self.assertEqual(self.upload("Play", "2", {}, [("files", "a", big)], token="wrong")[0], 403)
+        self.assertEqual(self.upload("Play", "99", {}, [("files", "a", b"x")])[0], 400)
+        keep, w.KEEP_FREE = w.KEEP_FREE, 1 << 60
+        self.assertEqual(self.upload("Play", "2", {}, [("files", "a", big)])[0], 507)
+        w.KEEP_FREE = keep
+        self.assertEqual(saved(), before)
+        # old ones go, new ones stay
+        os.utime(os.path.dirname(first), (0, 0))
+        self.upload("Play", "2", {}, [("files", "c.mp4", b"c")])
+        self.assertNotIn(first, saved())
+        self.assertIn(second, saved())
+        for name, safe in (("C:\\x\\a.mp4", "a.mp4"), ("..", "file"), ("", "file"), ("-l.png", "l.png"), (".hidden", "hidden"), ("a\x1b\nb", "a__b"),
+                           ("é" * 300 + ".mp4", "é" * 100 + ".mp4")):
+            self.assertEqual(w.file_name(name), safe)
+
     def test_channels(self):
         saved = w.gui.helper.saved_channels
         w.gui.helper.saved_channels = lambda: [{"title": f"News <{n}>", "url": f"http://x/{n}"} for n in range(600)]

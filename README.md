@@ -39,6 +39,10 @@ tv web --bind 127.0.0.1 --port 8000       # this machine only, another port
 tv web stop
 ```
 
+Files to play can be chosen on the server or on the computer or phone showing the
+page. Those are copied to `~/.cache/tv/uploads` and removed when something else is
+uploaded a day or more later.
+
 It runs in the background until you stop it or reboot. Without a password, anyone
 on your network can control the TV, browse file names and play or overwrite files
 your user can; visitors from the internet are refused. The connection is not encrypted, so do not open it

@@ -5,7 +5,8 @@ The pages are drawn from the same sections as the terminal menu, and every
 action runs the ordinary `tv` command. Usage: tv-web ADDRESS PORT, with an
 optional password in TV_WEB_PASSWORD.
 """
-import base64, hmac, importlib.machinery, importlib.util, ipaddress, os, secrets, shlex, socket, sys, threading, time
+import base64, errno, hmac, importlib.machinery, importlib.util, ipaddress, os, re, secrets, shlex, shutil, socket, sys, tempfile
+import threading, time
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
@@ -19,6 +20,9 @@ PASSWORD = os.environ.pop("TV_WEB_PASSWORD", "")  # popped, so that commands do 
 TOKEN = secrets.token_urlsafe(16)  # in every form, so that other web sites cannot press buttons here
 FROM_CONFIG = ("Display", "AirPlay", "Settings")
 MOST = 500  # channels on one page
+UPLOADS = os.path.join(gui.helper.CACHE, "uploads")
+KEEP_FREE = 1 << 30  # bytes of disk space that uploads leave alone
+KEEP_FOR = 24 * 3600  # seconds; older uploads go when a new one arrives, unless they are playing
 
 
 class Web(gui.App):
@@ -53,6 +57,24 @@ class Web(gui.App):
             elif isinstance(f, gui.Text) and f.key in form:
                 f.set(form[f.key])
 
+    def use_uploads(self, uploads):
+        """Put uploaded files into their fields: {field: [path]}."""
+        for f in self.section.fields:
+            new = uploads.get(getattr(f, "key", None))
+            if not new or f.path not in ("one", "many"):
+                continue
+            if f.path == "one":
+                f.set(new[0])
+            else:  # instead of earlier uploads, next to anything else in the field
+                try:
+                    old = [x for x in shlex.split(f.value) if not x.startswith(UPLOADS + "/")]
+                except ValueError:
+                    old = []
+                f.set(shlex.join(old + new))
+            for c in self.section.fields:  # "a picture file" rather than "a test pattern"
+                if isinstance(c, gui.Choice) and "file" in [v for v, _ in c.options]:
+                    c.value = "file"
+
     def press_button(self, button):
         f = self.section.fields[int(button.rstrip("+-"))]
         if button[-1] in "+-":
@@ -69,14 +91,135 @@ class Web(gui.App):
                 self.run(args)
 
 
+# ---------------------------------------------------------------- files sent by the browser
+
+class Full(Exception):
+    pass
+
+
+class Multipart:
+    """Reads a multipart/form-data request, writing files to disk as they arrive."""
+
+    def __init__(self, stream, size, boundary):
+        self.stream, self.left, self.size = stream, size, size
+        self.end, self.buffer = b"\r\n--" + boundary, b"\r\n"
+        self.folders = []
+
+    def more(self):
+        data = self.stream.read(min(self.left, 1 << 18))
+        if not data:
+            raise ValueError("the upload was cut off")
+        self.left -= len(data)
+        self.buffer += data
+
+    def until(self, mark, write):
+        while (at := self.buffer.find(mark)) < 0:
+            safe = max(0, len(self.buffer) - len(mark) + 1)  # the rest could be the start of the mark
+            write(self.buffer[:safe])
+            self.buffer = self.buffer[safe:]
+            self.more()
+        write(self.buffer[:at])
+        self.buffer = self.buffer[at + len(mark):]
+
+    def small(self, mark):
+        out = bytearray()
+
+        def write(data):
+            out.extend(data)
+            if len(out) > 200_000:
+                raise ValueError("too long")
+
+        self.until(mark, write)
+        return out.decode("utf-8", "replace")
+
+    def read(self):
+        """Returns ({field: text}, {field: [path]}). The token comes first; without it nothing is written."""
+        sent, files = {}, {}
+        self.small(self.end)
+        while True:
+            while len(self.buffer) < 2:
+                self.more()
+            if self.buffer[:2] == b"--":
+                return sent, files
+            head = self.small(b"\r\n\r\n")
+            name = re.search(r'[; ]name="([^"]*)"', head)
+            file = re.search(r'filename="([^"]*)"', head)
+            if not name or len(sent) > 200:
+                raise ValueError("not a form")
+            if not file:
+                sent[name[1]] = self.small(self.end)
+            elif not file[1]:  # no file chosen
+                self.small(self.end)
+            elif not right_token(sent):
+                raise PermissionError
+            else:
+                files.setdefault(name[1].removeprefix("upload:"), []).append(self.save(file[1]))
+
+    def save(self, name):
+        if not self.folders:
+            clean_uploads()
+            os.makedirs(UPLOADS, mode=0o700, exist_ok=True)
+            if shutil.disk_usage(UPLOADS).free - self.size < KEEP_FREE:
+                raise Full
+        self.folders.append(tempfile.mkdtemp(dir=UPLOADS))
+        path = os.path.join(self.folders[-1], file_name(name))
+        with open(path, "xb") as f:
+            self.until(self.end, f.write)
+        return path
+
+    def discard(self):
+        for folder in self.folders:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def drain(self):
+        """Browsers show an answer only once they have sent everything."""
+        while self.left > 0 and (data := self.stream.read(min(self.left, 1 << 18))):
+            self.left -= len(data)
+
+
+def file_name(name):
+    """The browser's file name, safe to use here."""
+    name = re.split(r"[/\\]", name.replace("%22", '"'))[-1]
+    name = "".join(c if c.isprintable() else "_" for c in name).strip().lstrip(".-")
+    stem, dot, ending = name.rpartition(".")
+    if dot and len(ending) < 10:
+        return stem.encode()[:200].decode("utf-8", "ignore") + "." + ending
+    return name.encode()[:200].decode("utf-8", "ignore") or "file"
+
+
+def clean_uploads():
+    try:
+        old = [e.path for e in os.scandir(UPLOADS) if e.is_dir(follow_symlinks=False) and e.stat().st_mtime < time.time() - KEEP_FOR]
+    except OSError:
+        return
+    if not old:
+        return
+    playing = ""
+    if gui.output_of("systemctl", "--user", "is-active", "tv-display").strip() == "active":
+        try:
+            p = gui.helper.Player()
+            playing = "\n".join(i["filename"] for i in p.get("playlist", []))
+            p.sock.close()
+        except (LookupError, OSError, ValueError):
+            return  # cannot tell what is in use
+    for folder in old:
+        if folder not in playing:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- pages
 
 def link(name, **query):
     return "/" + quote(name) + ("?" + urlencode(query) if query else "")
 
 
+def right_token(sent):
+    return hmac.compare_digest(sent.get("token", "").encode(), TOKEN.encode())
+
+
 def form(name, inside, tag="p"):
-    return (f'<form method="post" action="{escape(link(name))}"><{tag}>'
+    files = ' enctype="multipart/form-data"' if 'type="file"' in inside else ""
+    return (f'<form method="post"{files} action="{escape(link(name))}"><{tag}>'
             f'<input type="hidden" name="token" value="{TOKEN}">{inside}</{tag}></form>\n')
 
 
@@ -108,7 +251,9 @@ def draw_field(f):
     else:
         box = f'<input {name} value="{escape(f.value)}" placeholder="{escape(f.empty)}" size="40" autocapitalize="off">'
         if f.path in ("one", "many"):
-            box += " " + button("browse:" + f.key, "Browse")
+            box += " " + button("browse:" + f.key, "Browse the server")
+            box += (f'<br><label>or from this computer: <input type="file" name="upload:{escape(f.key)}"'
+                    f'{" multiple" if f.path == "many" else ""}></label>')
     return f"{label}<br>{box}" + (f" <small>{escape(hint)}</small>" if hint else "")
 
 
@@ -185,7 +330,7 @@ def draw_page(app, name, query):
             f'<pre style="white-space:pre-wrap">{escape(chr(10).join(output))}</pre>\n</body></html>\n')
 
 
-def handle_post(app, name, sent):
+def handle_post(app, name, sent, uploads):
     """Returns the address to go to next."""
     app.refresh()
     section, b = app.open(name), sent.get("b", "")
@@ -207,6 +352,7 @@ def handle_post(app, name, sent):
         app.watch()
         return link(name)
     app.fill(sent)
+    app.use_uploads(uploads)
     if b.startswith("browse:"):
         f = next(f for f in section.fields if f.key == b[7:] and f.path)
         return link(name, browse=f.key, dir=f.value if f.path == "one" and "://" not in f.value else "")
@@ -287,17 +433,37 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         size = self.headers.get("Content-Length", "")
-        if not size.isdigit() or int(size) > 200_000:
+        boundary = re.fullmatch(r'multipart/form-data; *boundary="?([^"; ]{1,70})"?', self.headers.get("Content-Type", ""))
+        if not size.isdigit() or int(size) > 200_000 and not boundary:
             return self.reply(400, "Bad request")
-        sent = parse_qs(self.rfile.read(int(size)).decode("utf-8", "replace"), keep_blank_values=True)
-        sent = {k: v[-1].replace("\0", "") for k, v in sent.items()}
-        name = self.section_name()
-        if not hmac.compare_digest(sent.get("token", "").encode(), TOKEN.encode()):
-            return self.reply(403, 'This page was out of date, nothing was done. <a href="/">Continue</a>')
+        name, uploads = self.section_name(), {}
+        old_page = 'This page was out of date, nothing was done. <a href="/">Continue</a>'
+        if boundary:
+            body = Multipart(self.rfile, int(size), boundary[1].encode())
+            try:
+                sent, uploads = body.read()
+            except (ValueError, OSError, Full) as e:
+                body.discard()
+                if isinstance(e, TimeoutError):
+                    return
+                body.drain()
+                if isinstance(e, PermissionError):
+                    return self.reply(403, old_page)
+                full = isinstance(e, Full) or getattr(e, "errno", None) == errno.ENOSPC
+                return self.reply(507 if full else 400, "There is not enough disk space on the server for this file." if full
+                                  else "The upload did not work. Go back and try again.")
+        else:
+            sent = parse_qs(self.rfile.read(int(size)).decode("utf-8", "replace"), keep_blank_values=True)
+            sent = {k: v[-1] for k, v in sent.items()}
+        if not right_token(sent):
+            return self.reply(403, old_page)
+        sent = {k: v.replace("\0", "") for k, v in sent.items()}
         try:
             with APP.lock:
-                goto = handle_post(APP, name, sent)
+                goto = handle_post(APP, name, sent, uploads)
         except (ValueError, LookupError, StopIteration, TypeError, AttributeError):
+            if boundary:
+                body.discard()
             return self.reply(400, "Bad request")
         end = time.monotonic() + 20
         while APP.busy and time.monotonic() < end:
