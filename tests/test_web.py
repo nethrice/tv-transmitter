@@ -218,6 +218,16 @@ class Pages(unittest.TestCase):
         self.assertEqual(self.ask("/tv.css")[1], w.CSS)
         self.assertEqual(self.ask("/tv.js")[1], w.JS)
 
+    def test_headers(self):
+        """Safari refuses files whose type is sent twice."""
+        for path, kind in (("/", "text/html"), ("/tv.css", "text/css"), ("/tv.js", "text/javascript"), ("/live", "application/json")):
+            c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
+            c.request("GET", path)
+            headers = c.getresponse().getheaders()
+            names = [k.lower() for k, _ in headers]
+            self.assertEqual(len(names), len(set(names)), path)
+            self.assertTrue(dict(headers)["Content-Type"].startswith(kind), path)
+
     def test_fitting_fields(self):
         """Fields that do not fit the other choices are marked, and the script can ask again."""
         page = self.ask("/Test%20card")[1]

@@ -464,7 +464,7 @@ def draw_page(app, name, query):
     refresh = 2 if app.busy else 10 if name == "Remote" else 0
     return (f'<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>{escape(name)} – tv</title>\n'
             '<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">\n'
-            f'<link rel="icon" href="data:,"><link rel="stylesheet" href="/tv.css?{VERSION}"><script src="/tv.js?{VERSION}" defer></script>\n'
+            f'<link rel="icon" href="data:,"><link rel="stylesheet" href="/tv.css?v={VERSION}"><script src="/tv.js?v={VERSION}" defer></script>\n'
             + (f'<noscript><meta http-equiv="refresh" content="{refresh}"></noscript>\n' if refresh else "")
             + f'</head><body data-list="{app.list_id()}">\n<header><div class="wide">{put("now", extra=" class=now")}{keys}</div></header>\n'
             f'<div class="wide page"><nav>{menu}</nav>\n<main>{put("output", extra=" aria-live=polite")}\n'
@@ -627,7 +627,8 @@ function upload(form, data) {
 }
 
 addEventListener('submit', async e => {
-  const form = e.target, data = new FormData(form, e.submitter);
+  const form = e.target, data = new FormData(form);
+  if (e.submitter?.name) data.set(e.submitter.name, e.submitter.value);
   if (form.method !== 'post') return;
   if (all('input[type=file]', form).some(i => i.files.length)) {
     e.preventDefault();
@@ -731,9 +732,12 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, code, text="", **headers):
         data = text.encode("utf-8", "replace")
         self.send_response(code)
-        for k, v in {"Content-Security-Policy": POLICY, "X-Content-Type-Options": "nosniff", "Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(data)), "Cache-Control": "no-store",
-                     "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin", **headers}.items():
-            self.send_header(k.replace("_", "-"), v)
+        # each header once: Safari refuses a stylesheet that comes with two types
+        for k, v in {"Content-Security-Policy": POLICY, "X-Content-Type-Options": "nosniff",
+                     "Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(data)),
+                     "Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
+                     **{k.replace("_", "-"): v for k, v in headers.items()}}.items():
+            self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
